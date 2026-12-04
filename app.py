@@ -30,7 +30,7 @@ CLEAN_RE = re.compile(r"\[(?:mood|score|next)[^\]]*\]")
 MOOD_RE = re.compile(r"\s*\[mood:(\w+)\]")
 
 PRICE = 150000
-FREE_MSGS = int(os.environ.get("FREE_MSGS", "3"))      # bepul sinov xabarlari soni (0 = yo'q)
+FREE_MSGS = int(os.environ.get("FREE_MSGS", "0"))      # bepul sinov xabarlari soni (0 = yo'q)
 PAY_CARD = os.environ.get("PAY_CARD", "")              # karta raqami (Render'da yoziladi)
 PAY_NAME = os.environ.get("PAY_NAME", "")              # karta egasi
 TTS_VOICE = os.environ.get("TTS_VOICE", "uz-UZ-SardorNeural")  # yoki uz-UZ-MadinaNeural
@@ -1014,7 +1014,7 @@ footer{padding:40px 0 60px;color:var(--mut);font-size:14px;border-top:1px solid 
 .page h2{font-family:var(--serif);font-size:38px;margin:0 0 6px}
 
 /* learn */
-.learn{display:grid;grid-template-columns:310px 1fr;gap:18px;height:calc(100vh - 66px);padding:18px 24px;max-width:1500px;margin:0 auto}
+.learn{display:grid;grid-template-columns:310px 1fr;gap:18px;height:calc(100vh - 66px);height:calc(100dvh - 66px);padding:18px 24px;max-width:1500px;margin:0 auto}
 .side{display:flex;flex-direction:column;gap:14px;overflow-y:auto;min-height:0}
 .panel{background:linear-gradient(180deg,var(--s2),var(--s1));border:1px solid var(--line);border-radius:20px;padding:18px}
 .teacher{display:flex;align-items:center;gap:16px}
@@ -1099,9 +1099,22 @@ td{padding:11px 12px;border-bottom:1px solid var(--line)}
 
 @media (max-width:900px){
   .hero{grid-template-columns:1fr;padding-top:50px}
-  .learn{grid-template-columns:1fr;height:auto;padding:12px}
-  .side{max-height:none}
-  #chat{min-height:60vh}
+  .learn{display:flex;flex-direction:column;height:auto;padding:12px;gap:14px}
+  .chatcol{order:-1}
+  .side{max-height:none;overflow:visible}
+  #chat{min-height:58vh;max-height:68vh;padding:14px}
+  #composer{position:sticky;bottom:0;background:var(--bg);padding:8px 0 10px;z-index:5}
+  #send{padding:0 16px}
+  .hero{padding:40px 0 30px;gap:30px}
+  .hero .cta button{width:100%}
+  .sec{padding:44px 0}
+  .price{padding:34px 20px}
+  .price .amt{font-size:56px}
+  .sup{height:calc(100dvh - 330px);min-height:340px}
+  .wrap{padding:0 16px}
+  .page h2{font-size:30px}
+  .mbox{padding:22px}
+  input,textarea,select{font-size:16px}
   .two{grid-template-columns:1fr}
   .msg,.sb{max-width:92%}
   #menuBtn{display:inline-block}
@@ -1178,6 +1191,7 @@ nav.top .links{display:flex;gap:4px;align-items:center}
           <li>Prompt yozish 0 dan, o'zbek tilida</li>
           <li>Flow bilan AI video yaratish</li>
           <li>Qattiq ustoz va tiniq o'zbek ovozi</li>
+          <li>Dars chatiga yozish: to'lovdan keyin ochiladi</li>
           <li>Administrator bilan to'g'ridan-to'g'ri aloqa</li>
         </ul>
         <button class="gold" id="payBtn" style="width:100%;padding:16px;font-size:17px">To'lov qilish</button>
@@ -1226,6 +1240,10 @@ nav.top .links{display:flex;gap:4px;align-items:center}
         <button class="sm" id="clearChat">Ekranni tozalash</button>
       </div>
       <div id="chat"></div>
+      <div class="note hidden" id="lockBox" style="margin:0">
+        <b>Chatga yozish yopiq.</b> Kursga kirish uchun 150 000 so'm to'lang, keyin "Murojaat" bo'limida <b>"To'ladim"</b> deb yozing va chek rasmini yuboring. Administrator tasdiqlagach chat ochiladi.
+        <div style="margin-top:10px" class="row"><button class="sm gold" id="lockPay" type="button">To'lov qilish</button><button class="sm" id="lockSup" type="button">Murojaatga o'tish</button></div>
+      </div>
       <form id="composer">
         <button id="mic" type="button" title="Gapirish">🎤</button>
         <textarea id="inp" rows="1" placeholder="Javobingizni yozing yoki 🎤 bosib gapiring (Enter: yuborish)"></textarea>
@@ -1240,8 +1258,8 @@ nav.top .links{display:flex;gap:4px;align-items:center}
   <div class="wrap page">
     <h2>Murojaat</h2>
     <p class="mut" style="margin:0 0 18px">Administrator bilan to'g'ridan-to'g'ri yozishing mumkin. Javob kelganda bu yerda ko'rinadi.</p>
-    <div class="note">Kursni sotib olish: <b>150 000 so'm</b>ni to'lang, chek rasmini shu yerga yuboring. Administrator tekshirib, kursni ochadi va sizga xabar yozadi.
-      <div style="margin-top:10px"><button class="sm gold" id="buyMsg">Sotib olmoqchiman</button> <button class="sm" id="payInfo">To'lov rekvizitlari</button></div></div>
+    <div class="note">Dars chatiga faqat to'lov qilganlar yoza oladi. <b>150 000 so'm</b>ni to'lang, so'ng shu yerga <b>"To'ladim"</b> deb yozing va chek rasmini yuboring. Administrator tekshirib, kursni ochadi va sizga xabar yozadi.
+      <div style="margin-top:10px" class="row"><button class="sm gold" id="buyMsg">Sotib olmoqchiman</button> <button class="sm gold" id="paidMsg">To'ladim</button> <button class="sm" id="payInfo">To'lov rekvizitlari</button></div></div>
     <div class="sup">
       <div class="thread" id="supThread"></div>
       <form id="supForm" class="row" style="flex-wrap:nowrap">
@@ -1515,14 +1533,14 @@ async function poll() {
     lastUnread = j.unread;
     if (lastPaid === false && j.paid) { toast("To'lov tasdiqlandi! Kursga to'liq kirish ochildi."); beep(660, 0.4, 'sine', 0.2); }
     lastPaid = j.paid;
-    if (user) user.paid = j.paid;
+    if (user) { user.paid = j.paid; applyLock(); }
   } catch (e) {}
 }
 
 // ---------- To'lov ----------
 function openPay(limit) {
   $('payLead').textContent = limit
-    ? "Bepul sinov tugadi. Davom etish uchun to'lov qiling."
+    ? "Chatga yozish uchun avval kursni to'lang."
     : "Kursga to'liq kirish uchun to'lov qiling.";
   $('payCard').textContent = cfg.card || "Rekvizitlar \"Murojaat\" bo'limida beriladi";
   $('payHolder').textContent = cfg.holder || '';
@@ -1530,7 +1548,17 @@ function openPay(limit) {
 }
 
 // ---------- Dars ----------
+function applyLock() {
+  const locked = !(user && user.paid);
+  $('lockBox').classList.toggle('hidden', !locked);
+  $('composer').classList.toggle('hidden', locked);
+}
+async function refreshMe() {
+  try { const j = await (await fetch('/api/me')).json(); if (j.user) { user = j.user; lastPaid = user.paid; } } catch (e) {}
+  applyLock();
+}
 async function loadLearn() {
+  await refreshMe();
   try { await Promise.all([loadModels(), loadCurriculum(), loadHistory(), loadStats()]); }
   catch (e) { if (!['login', 'paywall'].includes(e.message)) toast(e.message, true); }
 }
@@ -1587,6 +1615,7 @@ async function sendChat() {
   const inp = $('inp');
   const text = inp.value.trim();
   if (!text || busy) return;
+  if (!(user && user.paid)) { openPay(true); return; }
   busy = true; $('send').disabled = true;
   stopSpeech();
   inp.value = '';
@@ -1885,6 +1914,9 @@ function bindUI() {
   $('menuBtn').onclick = () => $('links').classList.toggle('open');
   ['payHero', 'payBtn', 'payInfo'].forEach(i => $(i).onclick = () => openPay(false));
   $('goSupport').onclick = () => { hide('payModal'); go('support'); };
+  $('paidMsg').onclick = () => { $('supText').value = "Salom! 150 000 so'mni to'ladim. Chek rasmini yuboryapman."; $('supText').focus(); };
+  $('lockPay').onclick = () => openPay(false);
+  $('lockSup').onclick = () => go('support');
   $('buyMsg').onclick = () => { $('supText').value = "Salom! Kursni sotib olmoqchiman."; $('supText').focus(); };
   $('supForm').addEventListener('submit', sendSupport);
   $('supFile').onchange = () => { const f = $('supFile').files[0]; $('fileName').textContent = f ? 'Tanlandi: ' + f.name : ''; };
