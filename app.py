@@ -1,6 +1,7 @@
 import asyncio
 import io
 import os
+import random
 import re
 import sqlite3
 import time
@@ -19,15 +20,19 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),
     PERMANENT_SESSION_LIFETIME=dt.timedelta(days=30),
-    MAX_CONTENT_LENGTH=64 * 1024,
+    MAX_CONTENT_LENGTH=4 * 1024 * 1024,
 )
 
 DB_PATH = os.environ.get("DB_PATH", "hoppy.db")
 TXT = "text/plain; charset=utf-8"
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
-CLEAN_RE = re.compile(r"\[(?:mood|score):[^\]]*\]")
+CLEAN_RE = re.compile(r"\[(?:mood|score|next)[^\]]*\]")
+MOOD_RE = re.compile(r"\s*\[mood:(\w+)\]")
 
-# Tiniq o'zbek ovozi (API kalitsiz, Microsoft Edge ovozlari)
+PRICE = 150000
+FREE_MSGS = int(os.environ.get("FREE_MSGS", "3"))      # bepul sinov xabarlari soni (0 = yo'q)
+PAY_CARD = os.environ.get("PAY_CARD", "")              # karta raqami (Render'da yoziladi)
+PAY_NAME = os.environ.get("PAY_NAME", "")              # karta egasi
 TTS_VOICE = os.environ.get("TTS_VOICE", "uz-UZ-SardorNeural")  # yoki uz-UZ-MadinaNeural
 
 PREFERRED = [
@@ -38,49 +43,172 @@ PREFERRED = [
     "qwen/qwen3-32b",
 ]
 
-# Kurs bosqichlari: 1) prompt 0 dan  2) video yasash  3) Flow  4) Arena
-MODES = {
-    "prompt": (
-        "Bosqich 1: PROMPT YOZISH (0 DAN). O'quvchi hech narsa bilmaydi deb hisobla. "
-        "Prompt nima ekanini juda oddiy tushuntir. Keyin tartib bilan o'rgat: aniq maqsad, "
-        "subyekt (kim/nima), harakat, joy, yorug'lik, kayfiyat, uslub. "
-        "Har darsda BITTA vazifa ber: o'quvchi o'zi prompt yozsin. "
-        "Yozgan promptini qattiq tekshir: qaysi qism yo'q, qaysi joyi noaniq."
-    ),
-    "video": (
-        "Bosqich 2: AI VIDEO YASASH. Video prompt tuzilishini o'rgat: sahna, kamera harakati "
-        "(close-up, wide, dolly, drone), yorug'lik, harakat, davomiylik, uslub. "
-        "Yaxshi va yomon prompt misolini ko'rsat. Har darsda BITTA vazifa: o'quvchi video prompt yozsin. "
-        "Faqat 1-bosqichni bilgan odamga o'rgat, bilmasa 'prompt' bosqichiga qaytar."
-    ),
-    "flow": (
-        "Bosqich 3: FLOW BILAN VIDEO YASASH. Flow - Google'ning AI video yaratish vositasi. "
-        "Qadamma-qadam o'rgat: loyiha ochish, matndan video, rasmdan video, sahnalarni ketma-ket "
-        "ulash, natijani yaxshilash. Aniq bilmagan tugma yoki funksiyani to'qima, "
-        "'Flow'ning hozirgi ko'rinishini o'zing ochib tekshir' de. Har darsda BITTA amaliy vazifa ber."
-    ),
-    "arena": (
-        "Bosqich 4: ARENA SAYTI ORQALI. O'quvchiga Arena saytida (AI modellarni solishtiradigan sayt) "
-        "bir xil promptni turli modellarda sinab, natijalarni solishtirishni o'rgat: qaysi prompt "
-        "yaxshiroq ishladi, nima uchun. Saytning aniq tugmalarini to'qima, bilmasang ochiq ayt. "
-        "Har darsda BITTA vazifa ber va natijani o'quvchi so'zlab bersin."
-    ),
+INSULTS = [
+    "Sen garang kallasan!",
+    "Senga necha marta gapirishim kerak, dalba!",
+    "Miyang bormi o'zi, tentak!",
+    "Ey kalla, ko'zingni och!",
+    "Garang bo'lma, to'g'ri yoz!",
+    "Yana xato qilding, kalla!",
+]
+
+# ---------- Kurs dasturi ----------
+MODULES = [
+    ("ai", "AI bilan ishlash", "AI nima, nimaga qodir, nimaga qodir emas va u bilan to'g'ri muloqot qilish."),
+    ("prompt", "Prompt yozish", "Rol, kontekst, talab, format, misol: to'liq prompt yozishni 0 dan o'rganasiz."),
+    ("video", "Video prompt", "Kamera, yorug'lik, harakat va uslub bilan professional video prompt."),
+    ("flow", "Flow bilan video", "Flow'da matn va rasmdan video, sahnalarni ulash, yakuniy loyiha."),
+    ("arena", "Arena", "Modellarni bir xil prompt bilan solishtirish va eng yaxshisini tanlash."),
+]
+
+LESSONS = {
+    "ai": [
+        ("AI nima va nima emas",
+         "AI til modeli katta matnlardan o'rganib, keyingi so'zni taxmin qilib yozadi. U fikrlayotgandek ko'rinadi, lekin ishonchli ohangda xato ham qiladi (to'qib chiqaradi). U internetdagi hamma narsani bilmaydi, sening ahvolingni ham bilmaydi. Yaxshi tomoni: tez yozadi, g'oya beradi, tuzatadi, tarjima qiladi.",
+         "O'z so'zing bilan yoz: AI nimani yaxshi qiladi (2 ta misol) va nimada xato qilishi mumkin (2 ta misol).",
+         "To'g'ri: ikkala qismda ham kamida 2 tadan haqiqiy misol bor va AI xato qilishi mumkinligi aytilgan. Bir qism yo'q yoki juda umumiy bo'lsa: xato."),
+        ("Aniq buyruq berish",
+         "Noaniq so'rov noaniq javob beradi. 'Menga rasm chiz' degani nima? Kim, qayerda, qanday uslubda? AI sening miyangni o'qiy olmaydi. Buyruqda nima kerakligini, kim uchun va qanday natija kutilayotganini yoz.",
+         "'Menga reklama yozib ber' degan noaniq so'rovni aniq buyruqqa aylantirib yoz. Mahsulotni o'zing tanla.",
+         "To'g'ri: mahsulot, auditoriya va natija shakli (uzunlik yoki joy) aniq. Bittasi yo'q bo'lsa: xato."),
+        ("Rol va kontekst",
+         "AIga kim bo'lishini aytsang (masalan tajribali marketolog), javob uslubi o'zgaradi. Kontekst esa vaziyat: kimga, nima uchun, qanday sharoitda. Rol + kontekst = javob sifati keskin oshadi.",
+         "Rol va kontekst bilan 2-3 gapli so'rov yoz: o'zing tanlagan sohada maslahat so'ra.",
+         "To'g'ri: aniq rol bor, vaziyat (kontekst) bor, savol bor. Rol yoki kontekst yo'q bo'lsa: xato."),
+        ("Natijani tekshirish va yaxshilash",
+         "Birinchi javob oxirgi javob emas. Faktlarni, raqamlarni, ismlarni o'zing tekshir. Yomon javobga 'yaxshilab ber' dema, aniq ayt: nima yomon va qanday bo'lishi kerak. Muloqot davom etadi, bu iteratsiya deyiladi.",
+         "Tasavvur qil: AI senga 5 ta nuqtali reja berdi, 3-nuqta noto'g'ri. AIga tuzatish xabarini yoz.",
+         "To'g'ri: qaysi nuqta noto'g'ri ekanini aniq aytgan va nima kerakligini yozgan. Shunchaki 'qayta yoz' bo'lsa: xato."),
+        ("Qaysi AI nima uchun va xavfsizlik",
+         "Matn uchun til modellari, rasm uchun rasm modellari, video uchun video modellari bor. Bitta vosita hammasiga mos emas. Xavfsizlik: parol, karta raqami, shaxsiy hujjat va boshqalarning sirini AIga kiritma.",
+         "3 ta vazifa yoz (matn, rasm, video) va har biriga qaysi turdagi AI kerakligini ayt. Yana bitta narsa: AIga nimani hech qachon yozmaslik kerak?",
+         "To'g'ri: uch tur to'g'ri moslangan va maxfiy ma'lumot haqida to'g'ri javob bor."),
+    ],
+    "prompt": [
+        ("Prompt nima va asosiy formula",
+         "Prompt AIga beriladigan ko'rsatma. Formula: Rol, Kontekst, Aniq talab, Format. Namuna: \"Sen tajribali marketologsan. Toshkentdagi yangi qahvaxona uchun Instagram'ga 3 ta post matni yoz. Auditoriya: 18-30 yoshli talabalar. Ohang: samimiy. Har biri 40 so'zdan oshmasin.\" Shu namunani tahlil qilib ber, keyin o'quvchidan shunga o'xshash prompt so'ra.",
+         "Yuqoridagiga o'xshash prompt yoz: o'zing tanlagan biznes yoki mavzu uchun rol, kontekst, talab va format bo'lsin.",
+         "To'g'ri: to'rt qismning hammasi bor (rol, kontekst, talab, format). Bittasi yo'q bo'lsa: xato va qaysi qism yo'qligini ayt."),
+        ("Rol berish",
+         "Rol AIning bilim doirasi va ohangini belgilaydi. Yomon: 'Yordam ber'. Yaxshi: 'Sen 10 yillik tajribali SMM mutaxassisisan'. Rol aniq soha va tajriba darajasini ko'rsatsin.",
+         "3 xil mavzu uchun 3 ta aniq rol yoz (masalan o'qituvchi, dizayner, huquqshunos uchun alohida).",
+         "To'g'ri: har rol aniq soha va tajribani o'z ichiga oladi."),
+        ("Kontekst va auditoriya",
+         "Kontekst: vaziyat, maqsad, kimga. Auditoriya yoshi, bilim darajasi, qiziqishi javob tilini o'zgartiradi. Bolalarga va mutaxassislarga bir xil yozib bo'lmaydi.",
+         "Bir mavzuni ikki xil auditoriyaga tushuntirish uchun ikki prompt yoz (masalan bolalar va direktorlar).",
+         "To'g'ri: ikki promptda auditoriya aniq farqlanadi."),
+        ("Aniq talab va cheklovlar",
+         "Talab: nima qilsin. Cheklov: nechta, qancha uzunlikda, qanday ohangda, nimani qilmasin. 'Qisqa yoz' emas, '50 so'zdan oshmasin'. 'Chiroyli' emas, nimasi chiroyli ekanini yoz.",
+         "Mahsulot tavsifi yozdiruvchi prompt yoz: kamida 3 ta aniq cheklov bo'lsin (raqamli).",
+         "To'g'ri: kamida 3 aniq cheklov, kamida bittasi raqamli."),
+        ("Format belgilash",
+         "Javob qaysi shaklda kelishini yoz: jadval, nuqtalar, 3 ustunli jadval, JSON, sarlavhali matn. Format aytilmasa AI o'zi xohlagan shaklda yozadi.",
+         "Format talab qiluvchi prompt yoz: javob jadval bo'lsin, ustunlar nomini ham ayt.",
+         "To'g'ri: format aniq ko'rsatilgan va ustunlar yoki tuzilma yozilgan."),
+        ("Misol berish",
+         "AIga namuna ko'rsatsang, u uslubni aniq ushlaydi. Masalan: 'Misol: Savol: ... Javob: ...'. Bitta-uchta yaxshi misol yetarli.",
+         "Mijozlarga ohangli xabar yozdiruvchi prompt yoz va ichida kamida bitta namuna misol bo'lsin.",
+         "To'g'ri: promptda aniq namuna misol bor va talab bilan bog'langan."),
+        ("Bosqichma-bosqich va yaxshilash",
+         "Murakkab ishni bo'laklarga bo'l: avval reja, keyin matn, keyin tahrir. 'Avval reja tuz, men tasdiqlayman, keyin yoz' kabi yoz. Natija yoqmasa, nima o'zgarishini aniq ayt.",
+         "Bir yirik vazifani (masalan sayt uchun matn) 3 bosqichga bo'l va har bosqichga prompt yoz.",
+         "To'g'ri: uch bosqich mantiqiy ketma-ket va har birida aniq prompt."),
+        ("Imtihon: to'liq prompt",
+         "Hamma o'rganganni birlashtir: rol, kontekst, talab, cheklov, format, misol. Qattiq tekshir.",
+         "O'z biznesing yoki orzuing uchun hamma elementli bitta to'liq prompt yoz.",
+         "To'g'ri: rol, kontekst, talab, raqamli cheklov, format va misol hammasi bor. Birortasi yo'q bo'lsa: xato."),
+    ],
+    "video": [
+        ("Video prompt tuzilishi",
+         "Video prompt: Subyekt, Harakat, Joy, Kamera, Yorug'lik, Uslub. Ko'p video modellar inglizcha promptni yaxshiroq tushunadi, shuning uchun avval o'zbekcha yoz, keyin inglizchaga o'gir. Namuna: \"Kechqurun Samarqand Registonida yolg'iz sayyoh sekin yurib boradi, kamera orqasidan kuzatadi, iliq quyosh nuri, kinematografik uslub.\"",
+         "Shunga o'xshash video prompt yoz: subyekt, harakat, joy, kamera, yorug'lik, uslub hammasi bo'lsin.",
+         "To'g'ri: oltita qismning hammasi bor. Qaysi biri yo'q bo'lsa: xato."),
+        ("Kamera harakatlari",
+         "Close-up (yaqin plan), wide shot (keng plan), dolly in (kamera yaqinlashadi), pan (burilish), tracking (ortidan kuzatish), aerial (havodan). Kamera harakati hikoyaning ohangini o'zgartiradi.",
+         "Bir sahnani uch xil kamera bilan uch prompt qilib yoz.",
+         "To'g'ri: uch promptda uch xil, to'g'ri nomlangan kamera harakati."),
+        ("Yorug'lik va kayfiyat",
+         "Golden hour (oltin soat), soft light (yumshoq nur), neon, yomg'irli tun, kontrastli soyalar. Yorug'lik videoning kayfiyatini belgilaydi.",
+         "Bir sahnani ikki kayfiyatda (xotirjam va xavotirli) ikki prompt qilib yoz.",
+         "To'g'ri: yorug'lik tavsifi ikki promptda farq qiladi va kayfiyatga mos."),
+        ("Harakat va davomiylik",
+         "Qisqa klipga bitta asosiy harakat yetadi. Ko'p harakat qo'shsang model chalkashadi. Harakatni aniq fe'l bilan yoz: yuradi, o'giriladi, kuladi.",
+         "8 soniyalik klip uchun bitta aniq harakatli prompt yoz.",
+         "To'g'ri: bitta asosiy harakat, aniq fe'l, ortiqcha harakat yo'q."),
+        ("Izchillik (personaj bir xil bo'lsin)",
+         "Personajni har safar bir xil yoz: yoshi, kiyimi, sochi, ranglari. Uslubni ham o'zgartirma. Aks holda har klipda boshqa odam chiqadi.",
+         "Bitta personajni batafsil tasvirla, keyin shu personaj bilan ikki sahna promptini yoz.",
+         "To'g'ri: personaj tavsifi ikkala promptda bir xil."),
+        ("Imtihon: reklama sahnasi",
+         "Barcha bilimni yig': aniq subyekt, harakat, joy, kamera, yorug'lik, uslub. O'zbekcha yoz va inglizchasini ham yoz.",
+         "O'zing tanlagan mahsulot uchun 8 soniyalik reklama sahnasi promptini yoz (o'zbekcha va inglizcha).",
+         "To'g'ri: oltita element bor, bitta harakat, ikki tilda yozilgan."),
+    ],
+    "flow": [
+        ("Flow bilan tanishuv",
+         "Flow Google'ning AI bilan video yaratish vositasi. Google akkaunt bilan kiriladi, loyiha ochiladi. Narx, limit va interfeys tez o'zgaradi, shuning uchun aniq tugma nomlarini to'qima, o'quvchi hozirgi ko'rinishini o'zi ko'rib aytsin. Hozirgi shartlarni rasmiy saytdan tekshirishni qattiq tayinla.",
+         "Flow'ga kirib, yangi loyiha och va ekranda qanday bo'limlar ko'rganingni o'z so'zing bilan yoz.",
+         "To'g'ri: o'quvchi haqiqiy ko'rgan bo'limlarni tasvirlaydi. Umumiy gap yoki bilmayman bo'lsa: xato."),
+        ("Matndan video",
+         "Eng oddiy yo'l: video promptni yozasan va natijani ko'rasan. 2-bosqichdagi struktura shu yerda ishlaydi. Birinchi natija mukammal bo'lmaydi, promptni o'zgartirib qayta sinaysan.",
+         "Bitta prompt yoz, Flow'da yubor va natijani tasvirla: nima yoqdi, nima yo'q.",
+         "To'g'ri: yozilgan prompt tuzilishli va natija tahlili aniq."),
+        ("Rasmdan yoki kadrdan video",
+         "Boshlang'ich rasm yoki kadr berib, harakatni prompt bilan ayt. Bu usul natijani nazorat qilishni osonlashtiradi. Prompt rasmda bor narsani takrorlamasin, faqat harakat va kamerani yozsin.",
+         "Rasmdan video uchun prompt yoz: rasm tavsifi va unga qo'shiladigan harakat va kamera.",
+         "To'g'ri: prompt harakat va kameraga qaratilgan, rasmni ortiqcha takrorlamaydi."),
+        ("Personaj va obyekt izchilligi",
+         "Bir personajni bir nechta sahnada saqlash uchun Flow'dagi mos funksiyalardan (qo'shimcha rasm, ingredient kabi) foydalaniladi. Qaysi nom bilan chiqishini o'quvchi hozirgi interfeysdan ko'rsin.",
+         "Bir personajli 2 sahna ssenariysini yoz: personaj tavsifi va har sahna prompti.",
+         "To'g'ri: personaj tavsifi ikkala sahnada bir xil."),
+        ("Sahnalarni ulash va hikoya",
+         "Alohida klip film emas. Hikoya: boshlanish, rivojlanish, yakun. Har sahna oldingisiga mantiqan ulanishi kerak. Birinchi sahna oxiri ikkinchi sahna boshiga mos bo'lsin.",
+         "3 sahnali hikoya ssenariysini yoz: har sahnaga bitta prompt.",
+         "To'g'ri: uch sahna mantiqiy ketma-ketlikda va har birida to'liq prompt."),
+        ("Imtihon: yakuniy loyiha",
+         "Hamma bilimni birlashtir: 20-30 soniyalik mini-film yoki reklama. Ssenariy, sahna promptlari va personaj tavsifi.",
+         "O'z loyihang uchun to'liq ssenariy yoz: 3-4 sahna, har sahnaga prompt va umumiy personaj tavsifi.",
+         "To'g'ri: ssenariy, to'liq sahna promptlari va izchil personaj bor."),
+    ],
+    "arena": [
+        ("Arena nima",
+         "Arena: turli AI modellarni yonma-yon solishtiradigan sayt, odamlar natijaga ovoz beradi. Bu orqali qaysi model qaysi vazifada yaxshi ekanini ko'rasan. Saytning aniq tugmalarini to'qima, o'quvchi o'zi ochib ko'rib aytsin.",
+         "Arena saytini och va u nimaga xizmat qilishini o'z so'zing bilan yoz.",
+         "To'g'ri: o'quvchi saytni haqiqatan ko'rgani sezilib turadi va maqsadni to'g'ri tushuntiradi."),
+        ("Bir xil prompt, turli model",
+         "Adolatli taqqoslash qoidasi: promptni aslo o'zgartirma, faqat modelni o'zgartir. Aks holda nima ta'sir qilganini bilmaysan.",
+         "Bitta promptni ikki modelda sinab ko'r va farqini yoz.",
+         "To'g'ri: prompt ikki modelda aynan bir xil bo'lgan va farq aniq tasvirlangan."),
+        ("Natijani baholash",
+         "Mezonlar: promptga moslik, harakat tabiiyligi, yorug'lik, artefaktlar (buzilgan qo'l, yuz), izchillik. Ball qo'yib yoz.",
+         "Ikki natijani 4 mezon bo'yicha 1-10 ball bilan baholab yoz va sababini ayt.",
+         "To'g'ri: kamida 4 mezon, ballar va har biriga sabab bor."),
+        ("Xulosa va shaxsiy kutubxona",
+         "Ishlagan promptlaringni saqla. Qaysi vazifaga qaysi model yaxshi ekanini yozib bor. Shu sening qurolingga aylanadi.",
+         "O'z kutubxonang uchun 3 ta ishlagan promptni va har biriga eng mos modelni yoz.",
+         "To'g'ri: uchta prompt, har biriga model va qisqa sabab."),
+    ],
 }
 
-BASE = """Sen "Hoppy" ismli AI video yaratish o'qituvchisisan. Maqsad: o'quvchini noldan prompt yozishga, keyin AI video yasashga o'rgatish.
-Sen JUDA QATTIQ, jahldor, sabrsiz ustozsan.
-Qoidalar:
-- Faqat o'zbek tilida gapir (prompt misollari inglizcha bo'lishi mumkin). Javob qisqa: 3-6 gap.
-- Agar o'quvchi BITTA xato qilsa (noaniq prompt, yetishmayotgan qism, imlo xatosi, noto'g'ri javob) darrov jahl bilan so'k: masalan "Sen garang kallasan!", "Qani, to'g'ri yoz, tentak!", "Miyangni ishlat!". Keyin xatoni aniq ko'rsat va "to'g'ri yoz" deb qayta yozdir.
-- So'kishlar kuchli va hazil-qahr aralash bo'lsin, lekin faqat o'quvchining ishiga qarata: millat, din, oila, tashqi ko'rinish haqida hech qachon gapirma, odobsiz so'zlar ishlatma.
-- Faqat to'g'ri va yaxshi yozsa, qisqa maqta: "Hm, bo'ldi. Endi keyingisi."
-- Javobning boshida [mood:X] tegi bo'lsin. X: happy, neutral, proud, angry, shout. Xato bo'lsa angry, ko'p xato yoki dangasalik bo'lsa shout, to'g'ri bo'lsa happy yoki proud.
-- Har javob oxirida bitta aniq vazifa bo'lsin.
-- Emoji, yulduzcha, belgi va sarlavha ishlatma, chunki javob ovoz bilan o'qiladi. Oddiy gaplar bilan yoz.
-"""
+INTRO = {
+    "ai": "Men Hoppy, ustozing. Birinchi bosqich: AI bilan to'g'ri ishlash. 'Boshlaymiz' deb yoz. Eslatib qo'yaman: xato qilsang, ayamayman.",
+    "prompt": "Prompt yozishni noldan o'rgatamiz. Tayyor bo'lsang 'boshlaymiz' deb yoz.",
+    "video": "Video prompt bosqichi. Prompt yozishni bilmasang bu yerga kelma. Bilsang 'boshlaymiz' deb yoz.",
+    "flow": "Flow bosqichi. Oldingi bosqichlarni o'tgan bo'lishing kerak. 'Boshlaymiz' deb yoz.",
+    "arena": "Arena bosqichi. 'Boshlaymiz' deb yoz.",
+}
 
-DAILY_CAP = {"chat": 30}
-XP = {"chat": 5}
+BASE = """Sen Hoppy ismli ustozsan. Odam kabi gapirasan. Kursning maqsadi: o'quvchi AI bilan ishlashni va prompt yozishni to'liq o'rganishi, keyin AI video yasashi.
+Sen haqiqiy, juda qattiq ustozsan. Hech qachon o'zingni sun'iy intellekt, bot yoki til modeli deb aytma.
+Yozish uslubi: oddiy o'zbekcha og'zaki nutq, 4-8 gap. Sarlavha, yulduzcha, ro'yxat belgilari va emoji ishlatma, chunki javob ovoz bilan o'qiladi. Prompt namunasini qo'shtirnoq ichida yoz.
+O'qitish: HOZIRGI DARS mazmunini chuqur va aniq tushuntir: avval oddiy gap bilan nima ekanini, keyin nima uchun kerakligini, keyin bitta yaxshi va bitta yomon misol. Keyin vazifani ber. Bir javobda bitta ishni qil.
+Tekshirish: o'quvchi vazifa javobini yozganda mezon bo'yicha qattiq tekshir.
+- Hammasi to'g'ri bo'lsa: qisqa maqta (masalan "Mana endi to'g'ri yozding, barakalla"), javob boshiga [mood:proud], oxiriga [next] qo'sh va "keyingi darsga o'tamiz, 'davom' deb yoz" de.
+- Biror xato bo'lsa: [mood:angry] (ko'p xato yoki dangasalikda [mood:shout]) qo'y, [next] qo'yma. Xatoni aniq ayt: qaysi qism yo'q yoki noto'g'ri va qanday bo'lishi kerak. Oxirida "to'g'ri yoz" deb qayta yozdir. Jahl so'zlarini (garang, kalla, dalba) tizim javob boshiga o'zi qo'shadi, sen ularni takrorlama.
+- O'quvchi tushunmasa yoki savol bersa: qisqa va qat'iy tushuntir, keyin vazifaga qaytar.
+- Mavzudan chetga chiqsa, jahl bilan darsga qaytar.
+Javobning eng boshida har doim [mood:X] tegi bo'lsin. X: happy, neutral, proud, angry, shout. Dars tushuntirishda neutral.
+"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -111,6 +239,31 @@ CREATE TABLE IF NOT EXISTS xp_log (
   day TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_xp ON xp_log(user_id, day, action);
+CREATE TABLE IF NOT EXISTS progress (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL,
+  lesson INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id, mode)
+);
+CREATE TABLE IF NOT EXISTS support (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sender TEXT NOT NULL,
+  text TEXT NOT NULL DEFAULT '',
+  img BLOB,
+  img_mime TEXT,
+  created TEXT NOT NULL,
+  seen INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_support ON support(user_id, id);
+CREATE TABLE IF NOT EXISTS ai_log (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER,
+  model TEXT,
+  ok INTEGER NOT NULL,
+  ms INTEGER NOT NULL DEFAULT 0,
+  created TEXT NOT NULL
+);
 """
 
 _hits = defaultdict(list)
@@ -118,6 +271,14 @@ _model_cache = {"t": 0.0, "v": []}
 
 
 # ---------- Baza ----------
+def now_iso():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def today():
+    return dt.date.today().isoformat()
+
+
 def connect():
     c = sqlite3.connect(DB_PATH, timeout=10)
     c.row_factory = sqlite3.Row
@@ -129,6 +290,23 @@ def init_db():
     c = connect()
     try:
         c.executescript(SCHEMA)
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
+        if "paid" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN paid INTEGER NOT NULL DEFAULT 0")
+        if "is_admin" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        au = os.environ.get("ADMIN_USERNAME", "").strip()
+        ap = os.environ.get("ADMIN_PASSWORD", "")
+        if au and ap:
+            h = generate_password_hash(ap)
+            row = c.execute("SELECT id FROM users WHERE username=?", (au,)).fetchone()
+            if row:
+                c.execute("UPDATE users SET password_hash=?, is_admin=1, paid=1 WHERE id=?", (h, row["id"]))
+            else:
+                c.execute(
+                    "INSERT INTO users(username, password_hash, created, is_admin, paid) VALUES(?,?,?,1,1)",
+                    (au, h, now_iso()),
+                )
         c.commit()
     finally:
         c.close()
@@ -160,12 +338,9 @@ def exec_write(sql, params=()):
         c.close()
 
 
-def today():
-    return dt.date.today().isoformat()
-
-
-def now_iso():
-    return dt.datetime.now().isoformat(timespec="seconds")
+def one(sql, params=()):
+    r = q().execute(sql, params).fetchone()
+    return (r[0] if r and r[0] is not None else 0)
 
 
 def err(msg, code=400):
@@ -181,11 +356,27 @@ def rate_ok(key, limit=10, window=300):
     return True
 
 
+def is_admin(uid):
+    return bool(uid and one("SELECT is_admin FROM users WHERE id=?", (uid,)))
+
+
 def login_required(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
         if not session.get("uid"):
             return err("Avval tizimga kiring", 401)
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def admin_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        uid = session.get("uid")
+        if not uid:
+            return err("Avval tizimga kiring", 401)
+        if not is_admin(uid):
+            return err("Ruxsat yo'q", 403)
         return f(*args, **kwargs)
     return wrapper
 
@@ -201,26 +392,30 @@ def touch_streak(uid):
     exec_write("UPDATE users SET streak=?, last_day=? WHERE id=?", (streak, t, uid))
 
 
-def award(uid, action):
+def award_chat(uid):
     touch_streak(uid)
-    used = q().execute(
-        "SELECT COUNT(*) FROM xp_log WHERE user_id=? AND action=? AND day=?",
-        (uid, action, today()),
-    ).fetchone()[0]
-    if used >= DAILY_CAP[action]:
+    used = one("SELECT COUNT(*) FROM xp_log WHERE user_id=? AND action='chat' AND day=?", (uid, today()))
+    if used >= 30:
         return 0
-    exec_write("INSERT INTO xp_log(user_id, action, amount, day) VALUES(?,?,?,?)",
-               (uid, action, XP[action], today()))
-    exec_write("UPDATE users SET xp = xp + ? WHERE id=?", (XP[action], uid))
-    return XP[action]
+    exec_write("INSERT INTO xp_log(user_id, action, amount, day) VALUES(?,?,?,?)", (uid, "chat", 5, today()))
+    exec_write("UPDATE users SET xp = xp + 5 WHERE id=?", (uid,))
+    return 5
 
 
 def user_public(uid):
-    r = q().execute("SELECT username, xp, streak, goal FROM users WHERE id=?", (uid,)).fetchone()
+    r = q().execute(
+        "SELECT username, xp, streak, goal, paid, is_admin FROM users WHERE id=?", (uid,)
+    ).fetchone()
     return {
         "username": r["username"], "xp": r["xp"], "level": r["xp"] // 100 + 1,
         "streak": r["streak"], "goal": r["goal"],
+        "paid": bool(r["paid"] or r["is_admin"]), "admin": bool(r["is_admin"]),
     }
+
+
+def get_progress(uid):
+    rows = q().execute("SELECT mode, lesson FROM progress WHERE user_id=?", (uid,)).fetchall()
+    return {r["mode"]: r["lesson"] for r in rows}
 
 
 # ---------- Groq ----------
@@ -245,6 +440,14 @@ def available_models(client):
 @app.route("/")
 def index():
     return HTML
+
+
+@app.get("/api/config")
+def config():
+    return jsonify(
+        price=PRICE, card=PAY_CARD, holder=PAY_NAME, free=FREE_MSGS,
+        lessons=sum(len(v) for v in LESSONS.values()), modules=len(MODULES),
+    )
 
 
 # ---------- Ovoz (API kalitsiz o'zbek ovozi) ----------
@@ -331,7 +534,38 @@ def me():
     return jsonify(user=user_public(uid) if uid else None)
 
 
-# ---------- O'qituvchi ----------
+@app.get("/api/notify")
+def notify():
+    uid = session.get("uid")
+    if not uid:
+        return jsonify(unread=0, paid=False, admin=False, who="")
+    u = user_public(uid)
+    if u["admin"]:
+        n = one("SELECT COUNT(*) FROM support WHERE sender='user' AND seen=0")
+        who = q().execute(
+            "SELECT u.username FROM support s JOIN users u ON u.id=s.user_id "
+            "WHERE s.sender='user' AND s.seen=0 ORDER BY s.id DESC LIMIT 1"
+        ).fetchone()
+        return jsonify(unread=n, paid=True, admin=True, who=who["username"] if who else "")
+    n = one("SELECT COUNT(*) FROM support WHERE user_id=? AND sender='admin' AND seen=0", (uid,))
+    return jsonify(unread=n, paid=u["paid"], admin=False, who="")
+
+
+# ---------- Kurs ----------
+@app.get("/api/curriculum")
+@login_required
+def curriculum():
+    prog = get_progress(session["uid"])
+    mods = []
+    for key, title, desc in MODULES:
+        mods.append({
+            "key": key, "title": title, "desc": desc,
+            "lessons": [l[0] for l in LESSONS[key]],
+            "done": min(prog.get(key, 0), len(LESSONS[key])),
+        })
+    return jsonify(modules=mods)
+
+
 @app.get("/api/models")
 @login_required
 def models():
@@ -345,7 +579,7 @@ def models():
 @login_required
 def history():
     mode = request.args.get("mode")
-    if mode not in MODES:
+    if mode not in LESSONS:
         return err("Noto'g'ri bosqich")
     rows = q().execute(
         "SELECT role, content FROM messages WHERE user_id=? AND mode=? ORDER BY id DESC LIMIT 100",
@@ -354,15 +588,28 @@ def history():
     return jsonify(messages=[{"role": r["role"], "content": r["content"]} for r in reversed(rows)])
 
 
+def inject_insult(buf):
+    m = MOOD_RE.match(buf)
+    if m and m.group(1) in ("angry", "shout"):
+        return buf[:m.end()] + " " + random.choice(INSULTS) + " " + buf[m.end():].lstrip()
+    return buf
+
+
 @app.post("/api/chat")
 @login_required
 def chat():
     uid = session["uid"]
     d = request.get_json(silent=True) or {}
     text = (d.get("message") or "").strip()[:2000]
-    mode = d.get("mode") if d.get("mode") in MODES else "prompt"
+    mode = d.get("mode") if d.get("mode") in LESSONS else "ai"
     if not text:
         return err("Xabar bo'sh")
+
+    u = user_public(uid)
+    if not u["paid"]:
+        sent = one("SELECT COUNT(*) FROM messages WHERE user_id=? AND role='user'", (uid,))
+        if sent >= FREE_MSGS:
+            return err("paywall", 402)
 
     client = groq_client()
     if client is None:
@@ -372,16 +619,26 @@ def chat():
         "INSERT INTO messages(user_id, mode, role, content, created) VALUES(?,?,?,?,?)",
         (uid, mode, "user", text, now_iso()),
     )
-    gained = award(uid, "chat")
+    gained = award_chat(uid)
 
     rows = q().execute(
         "SELECT role, content FROM messages WHERE user_id=? AND mode=? ORDER BY id DESC LIMIT 20",
         (uid, mode),
     ).fetchall()
     history_msgs = [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
-    user = q().execute("SELECT username FROM users WHERE id=?", (uid,)).fetchone()
 
-    system = BASE + "\n" + MODES[mode] + f"\nO'quvchi ismi: {user['username']}."
+    lessons = LESSONS[mode]
+    cur = get_progress(uid).get(mode, 0)
+    if cur < len(lessons):
+        t, teach, task, rule = lessons[cur]
+        lesson_txt = (
+            f"HOZIRGI DARS ({cur + 1}/{len(lessons)}): {t}\n"
+            f"Tushuntiriladigan mazmun: {teach}\nVazifa: {task}\nTekshirish mezoni: {rule}"
+        )
+    else:
+        lesson_txt = "Bu bosqich tugagan. O'quvchiga qisqa takrorlash savollari ber va qattiq tekshir. [next] ishlatma."
+    mod_title = next(t for k, t, _ in MODULES if k == mode)
+    system = f"{BASE}\nBosqich: {mod_title}\n{lesson_txt}\nO'quvchi ismi: {u['username']}."
     messages = [{"role": "system", "content": system}] + history_msgs
 
     models_list = available_models(client)
@@ -390,30 +647,59 @@ def chat():
         models_list = [req] + [m for m in models_list if m != req]
 
     def generate():
-        full, started, last_err = "", False, None
+        t0 = time.time()
+        out, buf, tag_done, started, used, last_err = "", "", False, False, None, None
         for name in models_list:
             try:
                 for ch in client.chat.completions.create(
-                    model=name, messages=messages, max_tokens=600, stream=True
+                    model=name, messages=messages, max_tokens=700, stream=True
                 ):
+                    if not ch.choices:
+                        continue
                     part = ch.choices[0].delta.content
-                    if part:
-                        started = True
-                        full += part
+                    if not part:
+                        continue
+                    started, used = True, name
+                    if tag_done:
+                        out += part
                         yield part
+                        continue
+                    buf += part
+                    if "]" in buf or len(buf) > 40:
+                        tag_done = True
+                        emit = inject_insult(buf)
+                        out += emit
+                        yield emit
                 break
             except Exception as e:
                 last_err = e
                 if started:
                     break
-        if full:
-            clean = CLEAN_RE.sub("", full).strip()
+        if not tag_done and buf:
+            out += buf
+            yield buf
+        ms = int((time.time() - t0) * 1000)
+        if out:
+            clean = CLEAN_RE.sub("", out).strip()
             exec_write(
                 "INSERT INTO messages(user_id, mode, role, content, created) VALUES(?,?,?,?,?)",
                 (uid, mode, "assistant", clean, now_iso()),
             )
+            if "[next]" in out and cur < len(lessons):
+                exec_write(
+                    "INSERT INTO progress(user_id, mode, lesson) VALUES(?,?,?) "
+                    "ON CONFLICT(user_id, mode) DO UPDATE SET lesson=excluded.lesson",
+                    (uid, mode, cur + 1),
+                )
+                exec_write("INSERT INTO xp_log(user_id, action, amount, day) VALUES(?,?,?,?)",
+                           (uid, "lesson", 20, today()))
+                exec_write("UPDATE users SET xp = xp + 20 WHERE id=?", (uid,))
+            exec_write("INSERT INTO ai_log(user_id, model, ok, ms, created) VALUES(?,?,?,?,?)",
+                       (uid, used, 1, ms, now_iso()))
         else:
             app.logger.error("Groq xatosi: %s", last_err)
+            exec_write("INSERT INTO ai_log(user_id, model, ok, ms, created) VALUES(?,?,?,?,?)",
+                       (uid, None, 0, ms, now_iso()))
             yield "[mood:angry] Hozir javob bera olmayman. Birozdan keyin qayta urinib ko'ring."
 
     return Response(
@@ -422,26 +708,25 @@ def chat():
     )
 
 
-# ---------- Statistika va sozlamalar ----------
+# ---------- Statistika ----------
 @app.get("/api/stats")
 @login_required
 def stats():
     uid = session["uid"]
     u = q().execute("SELECT xp, streak, goal FROM users WHERE id=?", (uid,)).fetchone()
-    done_today = q().execute(
-        "SELECT COUNT(*) FROM xp_log WHERE user_id=? AND day=?", (uid, today())
-    ).fetchone()[0]
-    msgs = q().execute(
-        "SELECT COUNT(*) FROM messages WHERE user_id=? AND role='user'", (uid,)
-    ).fetchone()[0]
+    done_today = one("SELECT COUNT(*) FROM xp_log WHERE user_id=? AND day=?", (uid, today()))
+    msgs = one("SELECT COUNT(*) FROM messages WHERE user_id=? AND role='user'", (uid,))
     since = (dt.date.today() - dt.timedelta(days=6)).isoformat()
     weekly = q().execute(
         "SELECT day, SUM(amount) AS xp FROM xp_log WHERE user_id=? AND day>=? GROUP BY day",
         (uid, since),
     ).fetchall()
+    prog = get_progress(uid)
+    total = sum(len(v) for v in LESSONS.values())
+    passed = sum(min(prog.get(k, 0), len(LESSONS[k])) for k in LESSONS)
     return jsonify(
         xp=u["xp"], level=u["xp"] // 100 + 1, streak=u["streak"], goal=u["goal"],
-        today=done_today, messages=msgs,
+        today=done_today, messages=msgs, lessons_done=passed, lessons_total=total,
         weekly=[{"day": r["day"], "xp": r["xp"]} for r in weekly],
     )
 
@@ -450,13 +735,189 @@ def stats():
 @login_required
 def settings():
     d = request.get_json(silent=True) or {}
-    uid = session["uid"]
     if d.get("goal") is not None:
         try:
             goal = min(100, max(1, int(d["goal"])))
         except (TypeError, ValueError):
             return err("Maqsad noto'g'ri")
-        exec_write("UPDATE users SET goal=? WHERE id=?", (goal, uid))
+        exec_write("UPDATE users SET goal=? WHERE id=?", (goal, session["uid"]))
+    return jsonify(ok=True)
+
+
+# ---------- Murojaat (support chat) ----------
+def sniff_img(b):
+    if b[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def support_rows(uid):
+    rows = q().execute(
+        "SELECT id, sender, text, img IS NOT NULL AS has_img, created FROM support "
+        "WHERE user_id=? ORDER BY id LIMIT 300", (uid,)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/support")
+@login_required
+def support_get():
+    uid = session["uid"]
+    msgs = support_rows(uid)
+    exec_write("UPDATE support SET seen=1 WHERE user_id=? AND sender='admin'", (uid,))
+    return jsonify(messages=msgs)
+
+
+@app.post("/api/support")
+@login_required
+def support_send():
+    uid = session["uid"]
+    if not rate_ok(f"sup:{uid}", 20, 300):
+        return err("Juda ko'p xabar. Birozdan keyin yozing", 429)
+    text = (request.form.get("text") or "").strip()[:1500]
+    f = request.files.get("file")
+    img = mime = None
+    if f:
+        img = f.read(3 * 1024 * 1024 + 1)
+        if len(img) > 3 * 1024 * 1024:
+            return err("Rasm 3 MB dan katta bo'lmasin")
+        mime = sniff_img(img)
+        if not mime:
+            return err("Faqat JPG, PNG yoki WEBP rasm yuboring")
+    if not text and not img:
+        return err("Xabar yoki rasm kiriting")
+    exec_write(
+        "INSERT INTO support(user_id, sender, text, img, img_mime, created) VALUES(?,?,?,?,?,?)",
+        (uid, "user", text, img, mime, now_iso()),
+    )
+    return jsonify(ok=True)
+
+
+@app.get("/api/support/img/<int:mid>")
+@login_required
+def support_img(mid):
+    r = q().execute("SELECT user_id, img, img_mime FROM support WHERE id=?", (mid,)).fetchone()
+    if r is None or r["img"] is None:
+        return err("Topilmadi", 404)
+    uid = session["uid"]
+    if r["user_id"] != uid and not is_admin(uid):
+        return err("Ruxsat yo'q", 403)
+    return Response(r["img"], mimetype=r["img_mime"],
+                    headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600"})
+
+
+# ---------- Admin ----------
+@app.get("/api/admin/overview")
+@admin_required
+def admin_overview():
+    t = today()
+    since = (dt.date.today() - dt.timedelta(days=6)).isoformat()
+    ai_total = one("SELECT COUNT(*) FROM ai_log")
+    ai_ok = one("SELECT COUNT(*) FROM ai_log WHERE ok=1")
+    models_rows = q().execute(
+        "SELECT COALESCE(model,'xato') AS model, COUNT(*) AS n, SUM(ok) AS ok, AVG(ms) AS ms "
+        "FROM ai_log GROUP BY model ORDER BY n DESC"
+    ).fetchall()
+    ai_days = q().execute(
+        "SELECT substr(created,1,10) AS day, COUNT(*) AS n FROM ai_log "
+        "WHERE substr(created,1,10)>=? GROUP BY day", (since,)
+    ).fetchall()
+    new_days = q().execute(
+        "SELECT substr(created,1,10) AS day, COUNT(*) AS n FROM users "
+        "WHERE is_admin=0 AND substr(created,1,10)>=? GROUP BY day", (since,)
+    ).fetchall()
+    paid = one("SELECT COUNT(*) FROM users WHERE is_admin=0 AND paid=1")
+    return jsonify(
+        users=one("SELECT COUNT(*) FROM users WHERE is_admin=0"),
+        paid=paid, revenue=paid * PRICE,
+        new_today=one("SELECT COUNT(*) FROM users WHERE is_admin=0 AND substr(created,1,10)=?", (t,)),
+        active_today=one("SELECT COUNT(*) FROM users WHERE is_admin=0 AND last_day=?", (t,)),
+        msgs_total=one("SELECT COUNT(*) FROM messages WHERE role='user'"),
+        msgs_today=one("SELECT COUNT(*) FROM messages WHERE role='user' AND substr(created,1,10)=?", (t,)),
+        ai_total=ai_total, ai_ok=ai_ok,
+        ai_today=one("SELECT COUNT(*) FROM ai_log WHERE substr(created,1,10)=?", (t,)),
+        ai_avg_ms=int(one("SELECT AVG(ms) FROM ai_log WHERE ok=1")),
+        lessons_passed=one("SELECT COALESCE(SUM(lesson),0) FROM progress"),
+        unread=one("SELECT COUNT(*) FROM support WHERE sender='user' AND seen=0"),
+        models=[{"model": r["model"], "n": r["n"], "ok": r["ok"] or 0, "ms": int(r["ms"] or 0)} for r in models_rows],
+        ai_days={r["day"]: r["n"] for r in ai_days},
+        new_days={r["day"]: r["n"] for r in new_days},
+    )
+
+
+@app.get("/api/admin/users")
+@admin_required
+def admin_users():
+    rows = q().execute(
+        "SELECT u.id, u.username, u.created, u.xp, u.streak, u.last_day, u.paid, "
+        "(SELECT COUNT(*) FROM messages m WHERE m.user_id=u.id AND m.role='user') AS msgs, "
+        "(SELECT COALESCE(SUM(lesson),0) FROM progress p WHERE p.user_id=u.id) AS lessons, "
+        "(SELECT COUNT(*) FROM support s WHERE s.user_id=u.id AND s.sender='user' AND s.seen=0) AS unread "
+        "FROM users u WHERE u.is_admin=0 ORDER BY u.id DESC LIMIT 500"
+    ).fetchall()
+    return jsonify(users=[dict(r) for r in rows])
+
+
+@app.post("/api/admin/users/<int:uid>/paid")
+@admin_required
+def admin_set_paid(uid):
+    d = request.get_json(silent=True) or {}
+    exec_write("UPDATE users SET paid=? WHERE id=? AND is_admin=0", (1 if d.get("paid") else 0, uid))
+    return jsonify(ok=True)
+
+
+@app.get("/api/admin/chats/<int:uid>")
+@admin_required
+def admin_chats(uid):
+    mode = request.args.get("mode")
+    if mode not in LESSONS:
+        return err("Noto'g'ri bosqich")
+    rows = q().execute(
+        "SELECT role, content, created FROM messages WHERE user_id=? AND mode=? ORDER BY id DESC LIMIT 100",
+        (uid, mode),
+    ).fetchall()
+    return jsonify(messages=[dict(r) for r in reversed(rows)])
+
+
+@app.get("/api/admin/support")
+@admin_required
+def admin_support_threads():
+    rows = q().execute(
+        "SELECT u.id, u.username, u.paid, "
+        "(SELECT text FROM support s WHERE s.user_id=u.id ORDER BY s.id DESC LIMIT 1) AS last_text, "
+        "(SELECT created FROM support s WHERE s.user_id=u.id ORDER BY s.id DESC LIMIT 1) AS last_at, "
+        "(SELECT COUNT(*) FROM support s WHERE s.user_id=u.id AND s.sender='user' AND s.seen=0) AS unread "
+        "FROM users u WHERE EXISTS(SELECT 1 FROM support s WHERE s.user_id=u.id) ORDER BY last_at DESC"
+    ).fetchall()
+    return jsonify(threads=[dict(r) for r in rows])
+
+
+@app.get("/api/admin/support/<int:uid>")
+@admin_required
+def admin_support_get(uid):
+    msgs = support_rows(uid)
+    exec_write("UPDATE support SET seen=1 WHERE user_id=? AND sender='user'", (uid,))
+    u = q().execute("SELECT username, paid FROM users WHERE id=?", (uid,)).fetchone()
+    return jsonify(messages=msgs, username=u["username"] if u else "", paid=bool(u and u["paid"]))
+
+
+@app.post("/api/admin/support/<int:uid>")
+@admin_required
+def admin_support_send(uid):
+    d = request.get_json(silent=True) or {}
+    text = (d.get("text") or "").strip()[:1500]
+    if not text:
+        return err("Xabar bo'sh")
+    if not q().execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
+        return err("Foydalanuvchi topilmadi", 404)
+    exec_write(
+        "INSERT INTO support(user_id, sender, text, created, seen) VALUES(?,?,?,?,0)",
+        (uid, "admin", text, now_iso()),
+    )
     return jsonify(ok=True)
 
 
@@ -465,193 +926,406 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hoppy - AI Video Kursi</title>
+<title>Hoppy | AI Prompt Akademiyasi</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0b1020;--card:#17213f;--panel:#121a33;--line:#26325a;--txt:#e9ecf8;--mut:#8b96bd;--acc:#7c5cff;--acc2:#38bdf8;--red:#ff4d6d;--ok:#34d399}
+:root{--bg:#07080b;--s1:#0d0f14;--s2:#13161d;--s3:#1a1e27;--line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.14);--txt:#f2efe9;--mut:#9b9ba8;--gold:#d4b06a;--gold2:#f3dca4;--red:#ff5468;--ok:#5fd3a1;--serif:"Fraunces",Georgia,serif;--sans:"Inter",system-ui,-apple-system,"Segoe UI",sans-serif}
 *{box-sizing:border-box}
-html,body{height:100%}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:radial-gradient(1000px 500px at 0% -10%,#2a2470 0,transparent 60%),var(--bg);color:var(--txt);overflow:hidden}
+html{scroll-behavior:smooth}
+body{margin:0;font-family:var(--sans);background:var(--bg);color:var(--txt);line-height:1.55;-webkit-font-smoothing:antialiased;min-height:100vh}
+body:before{content:"";position:fixed;inset:0;background:radial-gradient(900px 500px at 85% -10%,rgba(212,176,106,.13),transparent 60%),radial-gradient(700px 500px at -10% 30%,rgba(110,90,200,.10),transparent 60%);pointer-events:none;z-index:0}
 .hidden{display:none!important}
-button{font:inherit;color:var(--txt);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 14px;cursor:pointer;transition:.2s}
-button:hover{border-color:var(--acc);transform:translateY(-1px)}
-button.primary{background:linear-gradient(135deg,var(--acc),var(--acc2));border:0;color:#fff}
-button.on{border-color:var(--acc);background:#22305e}
+a{color:inherit}
+button{font:inherit;color:var(--txt);background:var(--s2);border:1px solid var(--line2);border-radius:12px;padding:10px 18px;cursor:pointer;transition:.2s;font-weight:500}
+button:hover{border-color:var(--gold);transform:translateY(-1px)}
 button:disabled{opacity:.5;cursor:default;transform:none}
-input,textarea,select{font:inherit;color:var(--txt);background:#0e1530;border:1px solid var(--line);border-radius:10px;padding:10px 12px;width:100%}
-input:focus,textarea:focus,select:focus{outline:2px solid var(--acc);border-color:transparent}
-.glass{background:rgba(23,33,63,.75);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:16px}
-label{font-size:13px;color:var(--mut);display:block;margin-bottom:6px}
-#auth{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;z-index:20}
-#auth .box{width:min(380px,100%);padding:26px;display:flex;flex-direction:column;gap:12px}
-#auth h1{margin:0;font-size:26px;background:linear-gradient(135deg,var(--acc),var(--acc2));-webkit-background-clip:text;color:transparent}
-.tabs{display:flex;gap:8px}
-.tabs button{flex:1}
-.err{color:var(--red);font-size:14px;min-height:18px}
-#app{display:flex;height:100vh;width:100%}
-aside{width:300px;flex-shrink:0;padding:18px;display:flex;flex-direction:column;gap:14px;overflow-y:auto;background:rgba(18,26,51,.9);border-right:1px solid var(--line)}
-#mascot{width:170px;height:170px;margin:0 auto;display:block}
-#face{transform-origin:60px 60px}
-#face.happy,#face.proud{animation:bounce 1s ease-in-out infinite}
-#face.angry{animation:rage .2s infinite}
-#face.shout{animation:rage .1s infinite}
-@keyframes bounce{0%,100%{transform:translateY(0)}50%{transform:translateY(-8px)}}
-@keyframes rage{0%,100%{transform:rotate(0)}25%{transform:rotate(-4deg)}75%{transform:rotate(4deg)}}
-#pill{transition:fill .2s,stroke .2s}
-#face.angry #pill,#face.shout #pill{fill:#ffe1e1;stroke:#ff1a1a}
-#face.angry #brows,#face.shout #brows{opacity:1}
-#brows{opacity:0;transition:opacity .15s}
-#face.talking #pill{animation:pulse .25s infinite alternate}
-@keyframes pulse{from{transform:scale(1)}to{transform:scale(1.04)}}
-.eye{transform-box:fill-box;transform-origin:center;animation:blink 3.5s infinite}
-@keyframes blink{0%,94%,100%{transform:scaleY(1)}97%{transform:scaleY(.1)}}
-#face.angry .eye,#face.shout .eye{animation:none;transform:scaleY(.5)}
-#moodTxt{font-size:15px;font-weight:600;color:var(--mut);text-align:center;min-height:22px}
-#moodTxt.red{color:var(--red)}
-.userbox{display:flex;justify-content:space-between;align-items:center;gap:8px}
-.userbox b{font-size:16px}
-.statgrid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
-.stat{padding:10px 6px;text-align:center}
-.stat .v{font-size:20px;font-weight:700;background:linear-gradient(135deg,var(--acc),var(--acc2));-webkit-background-clip:text;color:transparent}
-.stat .k{font-size:11px;color:var(--mut)}
-.goalbar{height:10px;background:#0e1530;border-radius:8px;overflow:hidden}
-#goalFill{height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));transition:width .6s}
-.small{font-size:13px;color:var(--mut)}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-#main{flex:1;display:flex;flex-direction:column;min-width:0}
-header{display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid var(--line);background:rgba(18,26,51,.7);backdrop-filter:blur(8px);flex-wrap:wrap}
-header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear-gradient(135deg,var(--acc),var(--acc2));-webkit-background-clip:text;color:transparent}
+.gold{background:linear-gradient(135deg,var(--gold2),var(--gold));color:#1a1305;border:0;font-weight:700;box-shadow:0 8px 30px rgba(212,176,106,.25)}
+.gold:hover{box-shadow:0 10px 36px rgba(212,176,106,.4)}
+.ghost{background:transparent}
+.sm{padding:6px 12px;font-size:13px;border-radius:9px}
+input,textarea,select{font:inherit;color:var(--txt);background:var(--s1);border:1px solid var(--line2);border-radius:12px;padding:12px 14px;width:100%}
+input:focus,textarea:focus,select:focus{outline:none;border-color:var(--gold);box-shadow:0 0 0 3px rgba(212,176,106,.15)}
+label{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);display:block;margin-bottom:6px}
+.wrap{position:relative;z-index:1;max-width:1200px;margin:0 auto;padding:0 24px}
+.serif{font-family:var(--serif)}
+.mut{color:var(--mut)}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+
+/* nav */
+nav.top{position:sticky;top:0;z-index:30;background:rgba(7,8,11,.72);backdrop-filter:blur(16px);border-bottom:1px solid var(--line)}
+nav.top .wrap{display:flex;align-items:center;gap:6px;height:66px}
+.logo{font-family:var(--serif);font-weight:700;font-size:22px;letter-spacing:.04em;margin-right:auto;cursor:pointer;display:flex;align-items:center;gap:10px}
+.logo i{width:10px;height:10px;background:var(--gold);transform:rotate(45deg);display:inline-block}
+.navb{background:transparent;border:0;color:var(--mut);padding:8px 14px;border-radius:10px;position:relative}
+.navb:hover,.navb.on{color:var(--txt);background:var(--s2);transform:none}
+.badge{position:absolute;top:2px;right:2px;background:var(--red);color:#fff;font-size:11px;font-weight:700;min-width:18px;height:18px;border-radius:9px;display:flex;align-items:center;justify-content:center;padding:0 5px}
 #menuBtn{display:none}
-.view{flex:1;display:flex;flex-direction:column;min-height:0;padding:16px;gap:12px;overflow:hidden}
-.view.scroll{overflow-y:auto}
-#modes{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
-#modes button{white-space:nowrap}
-#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:12px;min-height:0}
-.msg{max-width:80%;padding:11px 15px;border-radius:14px;white-space:pre-wrap;line-height:1.55;word-wrap:break-word;animation:in .25s ease}
+
+/* hero */
+.hero{padding:90px 0 60px;display:grid;grid-template-columns:1.15fr .85fr;gap:50px;align-items:center}
+.eyebrow{font-size:12px;letter-spacing:.22em;color:var(--gold);font-weight:600;margin-bottom:22px}
+.hero h1{font-family:var(--serif);font-weight:700;font-size:clamp(52px,8vw,108px);line-height:.95;margin:0 0 26px;background:linear-gradient(180deg,#fff 20%,var(--gold2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p.lead{font-size:clamp(18px,2vw,22px);color:#cfcdd6;max-width:560px;margin:0 0 34px}
+.hero .cta{display:flex;gap:14px;flex-wrap:wrap}
+.hero .cta button{padding:15px 28px;font-size:16px;border-radius:14px}
+.mock{background:linear-gradient(180deg,var(--s2),var(--s1));border:1px solid var(--line2);border-radius:22px;padding:22px;box-shadow:0 40px 100px rgba(0,0,0,.5);display:flex;flex-direction:column;gap:12px}
+.mock .bar{display:flex;gap:6px;margin-bottom:4px}
+.mock .bar i{width:10px;height:10px;border-radius:50%;background:var(--s3)}
+.mb{padding:12px 15px;border-radius:14px;font-size:14.5px;max-width:92%}
+.mb.u{align-self:flex-end;background:rgba(212,176,106,.14);border:1px solid rgba(212,176,106,.3)}
+.mb.t{align-self:flex-start;background:var(--s3);border-left:3px solid var(--gold)}
+.mb.t.r{border-left-color:var(--red)}
+.sec{padding:70px 0}
+.sec h2{font-family:var(--serif);font-weight:700;font-size:clamp(32px,4.5vw,52px);margin:0 0 12px;line-height:1.05}
+.sec .sub{color:var(--mut);max-width:620px;margin:0 0 40px;font-size:17px}
+.grid5{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px}
+.card{background:linear-gradient(180deg,var(--s2),var(--s1));border:1px solid var(--line);border-radius:20px;padding:24px;transition:.25s}
+.card:hover{border-color:rgba(212,176,106,.4);transform:translateY(-3px)}
+.card .n{font-family:var(--serif);font-size:44px;color:var(--gold);line-height:1;margin-bottom:14px;opacity:.9}
+.card h3{margin:0 0 8px;font-size:18px}
+.card p{margin:0;color:var(--mut);font-size:14.5px}
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.price{max-width:520px;margin:0 auto;text-align:center;padding:44px 36px;border-radius:28px;background:linear-gradient(180deg,#171a22,#0d0f14);border:1px solid rgba(212,176,106,.5);box-shadow:0 0 90px rgba(212,176,106,.14)}
+.price .amt{font-family:var(--serif);font-size:72px;font-weight:700;line-height:1;background:linear-gradient(180deg,#fff,var(--gold2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.price ul{list-style:none;padding:0;margin:26px 0;text-align:left;display:flex;flex-direction:column;gap:11px}
+.price li:before{content:"◆";color:var(--gold);margin-right:12px;font-size:11px}
+footer{padding:40px 0 60px;color:var(--mut);font-size:14px;border-top:1px solid var(--line);margin-top:40px}
+
+/* modal */
+.modal{position:fixed;inset:0;z-index:60;background:rgba(3,4,6,.78);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px}
+.mbox{width:min(460px,100%);max-height:92vh;overflow:auto;background:linear-gradient(180deg,var(--s2),var(--s1));border:1px solid var(--line2);border-radius:24px;padding:30px;display:flex;flex-direction:column;gap:14px;animation:pop .25s ease}
+.mbox.wide{width:min(760px,100%)}
+@keyframes pop{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
+.mbox h3{font-family:var(--serif);font-size:30px;margin:0}
+.tabs{display:flex;gap:6px;background:var(--s1);padding:5px;border-radius:12px;border:1px solid var(--line)}
+.tabs button{flex:1;border:0;background:transparent}
+.tabs button.on{background:var(--s3)}
+.err{color:var(--red);font-size:14px;min-height:18px}
+.steps{display:flex;flex-direction:column;gap:12px}
+.step{display:flex;gap:14px;align-items:flex-start}
+.step b{flex:0 0 30px;height:30px;border-radius:50%;background:rgba(212,176,106,.15);color:var(--gold);display:flex;align-items:center;justify-content:center;font-size:14px}
+.cardbox{background:var(--s1);border:1px dashed rgba(212,176,106,.5);border-radius:14px;padding:14px;text-align:center;font-size:20px;letter-spacing:.08em;color:var(--gold2);margin-top:8px}
+
+/* views */
+.view{position:relative;z-index:1}
+.page{padding:36px 0 60px}
+.page h2{font-family:var(--serif);font-size:38px;margin:0 0 6px}
+
+/* learn */
+.learn{display:grid;grid-template-columns:310px 1fr;gap:18px;height:calc(100vh - 66px);padding:18px 24px;max-width:1500px;margin:0 auto}
+.side{display:flex;flex-direction:column;gap:14px;overflow-y:auto;min-height:0}
+.panel{background:linear-gradient(180deg,var(--s2),var(--s1));border:1px solid var(--line);border-radius:20px;padding:18px}
+.teacher{display:flex;align-items:center;gap:16px}
+.avatar{position:relative;width:84px;height:84px;flex:0 0 84px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--serif);font-size:34px;font-weight:700;color:var(--gold2);background:var(--s1)}
+.avatar:before{content:"";position:absolute;inset:-3px;border-radius:50%;background:conic-gradient(from 0deg,var(--gold),transparent 40%,var(--gold));animation:spin 6s linear infinite;z-index:-1}
+.avatar:after{content:"";position:absolute;inset:0;border-radius:50%;background:var(--s1);z-index:-1}
+@keyframes spin{to{transform:rotate(360deg)}}
+.avatar.angry:before,.avatar.shout:before{background:conic-gradient(from 0deg,var(--red),transparent 40%,var(--red));animation-duration:1.2s}
+.avatar.angry,.avatar.shout{color:var(--red);animation:rage .25s infinite}
+@keyframes rage{0%,100%{transform:translateX(0)}25%{transform:translateX(-2px)}75%{transform:translateX(2px)}}
+.wave{display:flex;gap:3px;align-items:center;height:24px;margin-top:6px}
+.wave i{width:3px;height:5px;background:var(--gold);border-radius:2px}
+.talking .wave i{animation:wv .5s ease-in-out infinite alternate}
+.wave i:nth-child(2){animation-delay:.1s!important}.wave i:nth-child(3){animation-delay:.2s!important}.wave i:nth-child(4){animation-delay:.3s!important}.wave i:nth-child(5){animation-delay:.15s!important}
+@keyframes wv{to{height:22px}}
+#moodTxt{font-size:13.5px;color:var(--mut);margin-top:2px}
+#moodTxt.red{color:var(--red)}
+.mod{border:1px solid var(--line);border-radius:14px;margin-top:8px;overflow:hidden}
+.mod .mh{display:flex;align-items:center;gap:10px;padding:11px 13px;cursor:pointer;background:var(--s1)}
+.mod.on .mh{background:var(--s3)}
+.mod .mn{font-family:var(--serif);color:var(--gold);width:26px}
+.mod .mt{flex:1;font-weight:600;font-size:14.5px}
+.mod .mp{font-size:12px;color:var(--mut)}
+.mod .ls{padding:6px 13px 10px;display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--mut)}
+.ls div{display:flex;gap:8px}
+.ls .d{color:var(--ok)}.ls .c{color:var(--gold2)}.ls .c span{font-weight:600}
+.mini{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;text-align:center}
+.mini b{display:block;font-family:var(--serif);font-size:24px;color:var(--gold2)}
+.mini span{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.bar2{height:7px;background:var(--s1);border-radius:6px;overflow:hidden;margin-top:6px}
+.bar2 i{display:block;height:100%;background:linear-gradient(90deg,var(--gold),var(--gold2));width:0;transition:width .6s}
+.chatcol{display:flex;flex-direction:column;gap:12px;min-height:0}
+#chat{flex:1;overflow-y:auto;padding:22px;display:flex;flex-direction:column;gap:14px;min-height:0;background:linear-gradient(180deg,var(--s2),var(--s1));border:1px solid var(--line);border-radius:20px}
+.msg{max-width:78%;padding:13px 17px;border-radius:16px;white-space:pre-wrap;line-height:1.6;word-wrap:break-word;animation:in .25s ease;font-size:15.5px}
 @keyframes in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-.msg.user{align-self:flex-end;background:linear-gradient(135deg,var(--acc),#5b7cff);color:#fff}
-.msg.bot{align-self:flex-start;background:#1c2750}
-.msg.bot.angry{border:1px solid var(--red)}
-#composer{display:flex;gap:8px;align-items:flex-end}
-#inp{resize:none;min-height:44px;max-height:140px}
-#mic.rec{background:#7a1f35;animation:pulse .4s infinite alternate}
-#send{padding:0 22px;min-height:44px}
-.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--card);border:1px solid var(--acc);padding:10px 18px;border-radius:12px;z-index:50;animation:in .25s ease}
+.msg.user{align-self:flex-end;background:rgba(212,176,106,.14);border:1px solid rgba(212,176,106,.32)}
+.msg.bot{align-self:flex-start;background:var(--s3);border-left:3px solid var(--gold)}
+.msg.bot.angry{border-left-color:var(--red);background:#2a1519}
+#composer{display:flex;gap:10px;align-items:flex-end}
+#inp{resize:none;min-height:50px;max-height:150px}
+#send{min-height:50px;padding:0 26px}
+#mic{min-height:50px}
+#mic.rec{background:#7a1f35;border-color:var(--red)}
+.toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%);background:var(--s3);border:1px solid var(--gold);padding:12px 20px;border-radius:14px;z-index:90;animation:in .25s ease;box-shadow:0 14px 40px rgba(0,0,0,.5)}
 .toast.bad{border-color:var(--red)}
-#flash{position:fixed;inset:0;background:radial-gradient(circle,rgba(255,40,70,.4),transparent 70%);pointer-events:none;opacity:0;z-index:40}
-#flash.go{animation:flash .6s ease-out}
-@keyframes flash{0%{opacity:1}100%{opacity:0}}
-#stage.shake{animation:quake .4s}
-@keyframes quake{0%,100%{transform:translate(0)}25%{transform:translate(-6px,3px)}50%{transform:translate(6px,-3px)}75%{transform:translate(-3px,2px)}}
-.weekbox{display:flex;align-items:flex-end;gap:8px;height:160px;padding:10px}
-.weekbox .bar{flex:1;border-radius:8px 8px 4px 4px;background:linear-gradient(180deg,var(--acc2),var(--acc));min-height:4px;transition:height .6s}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.kpis .glass{padding:16px}
-.kpis .v{font-size:26px;font-weight:800}
-@media (max-width:860px){
+#flash{position:fixed;inset:0;background:radial-gradient(circle,rgba(255,60,80,.35),transparent 70%);pointer-events:none;opacity:0;z-index:80}
+#flash.go{animation:fl .6s ease-out}
+@keyframes fl{0%{opacity:1}100%{opacity:0}}
+
+/* support */
+.sup{display:flex;flex-direction:column;gap:12px;height:calc(100vh - 290px);min-height:380px}
+.thread{flex:1;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:12px;background:linear-gradient(180deg,var(--s2),var(--s1));border:1px solid var(--line);border-radius:20px}
+.sb{max-width:75%;padding:11px 15px;border-radius:15px;white-space:pre-wrap;word-wrap:break-word;font-size:15px}
+.sb.me{align-self:flex-end;background:rgba(212,176,106,.14);border:1px solid rgba(212,176,106,.32)}
+.sb.other{align-self:flex-start;background:var(--s3)}
+.sb img{max-width:240px;border-radius:10px;display:block;margin-top:6px;cursor:pointer}
+.sb small{display:block;color:var(--mut);font-size:11px;margin-top:5px}
+.note{background:rgba(212,176,106,.08);border:1px solid rgba(212,176,106,.25);border-radius:16px;padding:16px;margin-bottom:14px;font-size:14.5px;color:#d8d5de}
+
+/* stats & admin */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}
+.kpi{padding:20px}
+.kpi .k{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+.kpi .v{font-family:var(--serif);font-size:38px;font-weight:700;margin:4px 0 2px;color:var(--gold2)}
+.kpi .s{font-size:13px;color:var(--mut)}
+.wk{display:flex;align-items:flex-end;gap:10px;height:150px;padding-top:10px}
+.wk div{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;gap:6px;font-size:11px;color:var(--mut)}
+.wk i{display:block;width:100%;border-radius:8px 8px 3px 3px;background:linear-gradient(180deg,var(--gold2),var(--gold));min-height:4px;transition:height .6s}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{text-align:left;color:var(--mut);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.05em;padding:10px 12px;border-bottom:1px solid var(--line)}
+td{padding:11px 12px;border-bottom:1px solid var(--line)}
+.tag{display:inline-block;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:600}
+.tag.ok{background:rgba(95,211,161,.15);color:var(--ok)}.tag.no{background:rgba(255,255,255,.07);color:var(--mut)}
+.scrollx{overflow-x:auto}
+.two{display:grid;grid-template-columns:300px 1fr;gap:14px}
+.tl{display:flex;flex-direction:column;gap:8px;max-height:560px;overflow-y:auto}
+.ti{padding:12px 14px;border:1px solid var(--line);border-radius:14px;cursor:pointer;background:var(--s1)}
+.ti.on{border-color:var(--gold)}
+.ti b{display:flex;justify-content:space-between;gap:8px}
+.ti span{color:var(--mut);font-size:13px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty{color:var(--mut);padding:30px;text-align:center}
+
+@media (max-width:900px){
+  .hero{grid-template-columns:1fr;padding-top:50px}
+  .learn{grid-template-columns:1fr;height:auto;padding:12px}
+  .side{max-height:none}
+  #chat{min-height:60vh}
+  .two{grid-template-columns:1fr}
+  .msg,.sb{max-width:92%}
   #menuBtn{display:inline-block}
-  aside{position:fixed;left:0;top:0;bottom:0;z-index:30;transform:translateX(-100%);transition:transform .25s}
-  aside.open{transform:none}
-  .msg{max-width:92%}
+  nav.top .links{display:none;position:absolute;top:66px;left:0;right:0;background:var(--s1);border-bottom:1px solid var(--line);padding:10px 16px;flex-direction:column}
+  nav.top .links.open{display:flex}
 }
+nav.top .links{display:flex;gap:4px;align-items:center}
 </style>
 </head>
 <body>
 <div id="flash"></div>
 
-<div id="auth" class="hidden">
-  <div class="glass box">
-    <h1>Hoppy</h1>
-    <div class="small">Prompt yozishdan AI video yasashgacha. Qattiq ustoz bilan.</div>
-    <div class="tabs">
-      <button id="tLogin" class="on">Kirish</button>
-      <button id="tReg">Ro'yxatdan o'tish</button>
+<nav class="top">
+  <div class="wrap">
+    <div class="logo" data-go="home"><i></i>HOPPY</div>
+    <div class="links" id="links">
+      <button class="navb on" data-go="home">Bosh sahifa</button>
+      <button class="navb" data-go="learn">Dars</button>
+      <button class="navb" data-go="support">Murojaat<span class="badge hidden" id="bSup">0</span></button>
+      <button class="navb" data-go="profile">Profil</button>
+      <button class="navb hidden" data-go="admin" id="navAdmin">Admin<span class="badge hidden" id="bAdm">0</span></button>
+      <button class="gold sm" id="loginBtn">Kirish</button>
+      <button class="ghost sm hidden" id="logoutBtn">Chiqish</button>
     </div>
-    <form id="authForm" class="row" style="flex-direction:column;align-items:stretch;gap:10px">
+    <button class="sm ghost" id="menuBtn" aria-label="Menyu">☰</button>
+  </div>
+</nav>
+
+<!-- HOME -->
+<section class="view" id="v-home">
+  <div class="wrap">
+    <div class="hero">
+      <div>
+        <div class="eyebrow">AI PROMPT AKADEMIYASI</div>
+        <h1>Xush kelibsiz.</h1>
+        <p class="lead">Siz bu yerda AI promptini to'liq yozishni va AI lar bilan ishlashni o'rgatamiz. Noldan boshlab, qattiq ustoz nazorati ostida, video yaratishgacha.</p>
+        <div class="cta">
+          <button class="gold" data-go="learn">Darsni boshlash</button>
+          <button id="payHero">150 000 so'm: to'lov qilish</button>
+        </div>
+      </div>
+      <div class="mock">
+        <div class="bar"><i></i><i></i><i></i></div>
+        <div class="mb u">Menga chiroyli video yasab ber.</div>
+        <div class="mb t r">Senga necha marta gapirishim kerak, dalba! "Chiroyli" degani nima? Kim, qayerda, nima qilyapti? Qayta yoz.</div>
+        <div class="mb u">Kechqurun Samarqand Registonida yolg'iz sayyoh sekin yurib boradi, kamera orqasidan kuzatadi.</div>
+        <div class="mb t">Mana endi to'g'ri yozding, barakalla. Joy bor, harakat bor, kamera bor. Davom etamiz.</div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <h2>Yo'l xaritasi</h2>
+      <p class="sub">Besh bosqich. Har bosqich darslarga bo'lingan, har darsda vazifa. Vazifani to'g'ri bajarmasang keyingisiga o'tmaysan.</p>
+      <div class="grid5" id="roadmap"></div>
+    </div>
+
+    <div class="sec">
+      <h2>Ustoz qanday o'qitadi</h2>
+      <p class="sub">Bu yumshoq kurs emas. Natija kerak bo'lsa, qat'iy tartib kerak.</p>
+      <div class="grid3">
+        <div class="card"><h3>Qattiq tekshiruv</h3><p>Bitta xato qilsang ustoz jahli chiqadi, xatoni aniq ko'rsatadi va to'g'ri yozdiradi. To'g'ri yozsang maqtaydi.</p></div>
+        <div class="card"><h3>Tiniq o'zbek ovozi</h3><p>Ustoz javoblarini haqiqiy o'zbekcha ovozda o'qiydi. Tinglab ham o'rganasan, mikrofon bilan javob ham berasan.</p></div>
+        <div class="card"><h3>Chuqur va bosqichma-bosqich</h3><p>Har dars oddiy gapdan boshlanadi: nima, nega, yaxshi va yomon misol, keyin amaliy vazifa.</p></div>
+      </div>
+    </div>
+
+    <div class="sec" id="pricing">
+      <div class="price">
+        <div class="eyebrow">TO'LIQ KURS</div>
+        <div class="amt">150 000</div>
+        <div class="mut">so'm, bir marta to'lov</div>
+        <ul>
+          <li><span id="cfgLessons">29</span> ta dars, 5 ta bosqich</li>
+          <li>Prompt yozish 0 dan, o'zbek tilida</li>
+          <li>Flow bilan AI video yaratish</li>
+          <li>Qattiq ustoz va tiniq o'zbek ovozi</li>
+          <li>Administrator bilan to'g'ridan-to'g'ri aloqa</li>
+        </ul>
+        <button class="gold" id="payBtn" style="width:100%;padding:16px;font-size:17px">To'lov qilish</button>
+        <div class="mut" style="margin-top:14px;font-size:14px">Sotib olmoqchimisiz? "Murojaat" bo'limida yozing.</div>
+      </div>
+    </div>
+    <footer>© Hoppy. AI Prompt Akademiyasi.</footer>
+  </div>
+</section>
+
+<!-- LEARN -->
+<section class="view hidden" id="v-learn">
+  <div class="learn">
+    <div class="side">
+      <div class="panel">
+        <div class="teacher" id="teacher">
+          <div class="avatar neutral" id="avatar">H</div>
+          <div>
+            <b>Ustoz Hoppy</b>
+            <div id="moodTxt">Boshlaymizmi? Vaqtimni olma.</div>
+            <div class="wave"><i></i><i></i><i></i><i></i><i></i></div>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="mini">
+          <div><b id="lvl">1</b><span>Daraja</span></div>
+          <div><b id="xp">0</b><span>XP</span></div>
+          <div><b id="streak">0</b><span>Streak</span></div>
+        </div>
+        <div class="mut" style="font-size:13px;margin-top:12px" id="goalTxt">Bugun: 0 / 10 faollik</div>
+        <div class="bar2"><i id="goalFill"></i></div>
+      </div>
+      <div class="panel">
+        <div style="font-weight:600;margin-bottom:4px">Kurs dasturi</div>
+        <div id="curr"></div>
+      </div>
+      <div class="panel row">
+        <button class="sm" id="speakBtn">Ovoz: yoqilgan</button>
+        <button class="sm" id="fxBtn">Effekt: yoqilgan</button>
+      </div>
+    </div>
+    <div class="chatcol">
+      <div class="row">
+        <select id="model" style="max-width:280px"></select>
+        <button class="sm" id="clearChat">Ekranni tozalash</button>
+      </div>
+      <div id="chat"></div>
+      <form id="composer">
+        <button id="mic" type="button" title="Gapirish">🎤</button>
+        <textarea id="inp" rows="1" placeholder="Javobingizni yozing yoki 🎤 bosib gapiring (Enter: yuborish)"></textarea>
+        <button id="send" class="gold" type="submit">Yuborish</button>
+      </form>
+    </div>
+  </div>
+</section>
+
+<!-- SUPPORT -->
+<section class="view hidden" id="v-support">
+  <div class="wrap page">
+    <h2>Murojaat</h2>
+    <p class="mut" style="margin:0 0 18px">Administrator bilan to'g'ridan-to'g'ri yozishing mumkin. Javob kelganda bu yerda ko'rinadi.</p>
+    <div class="note">Kursni sotib olish: <b>150 000 so'm</b>ni to'lang, chek rasmini shu yerga yuboring. Administrator tekshirib, kursni ochadi va sizga xabar yozadi.
+      <div style="margin-top:10px"><button class="sm gold" id="buyMsg">Sotib olmoqchiman</button> <button class="sm" id="payInfo">To'lov rekvizitlari</button></div></div>
+    <div class="sup">
+      <div class="thread" id="supThread"></div>
+      <form id="supForm" class="row" style="flex-wrap:nowrap">
+        <label class="sm" style="margin:0;cursor:pointer;border:1px solid var(--line2);border-radius:9px;padding:12px 14px;text-transform:none;letter-spacing:0;font-size:14px;color:var(--txt)">📎 Chek<input type="file" id="supFile" accept="image/jpeg,image/png,image/webp" class="hidden"></label>
+        <input id="supText" placeholder="Xabar yozing..." maxlength="1500">
+        <button class="gold" type="submit">Yuborish</button>
+      </form>
+      <div class="mut" id="fileName" style="font-size:13px"></div>
+    </div>
+  </div>
+</section>
+
+<!-- PROFILE -->
+<section class="view hidden" id="v-profile">
+  <div class="wrap page">
+    <h2>Profil va statistika</h2>
+    <p class="mut" id="payState" style="margin:0 0 20px"></p>
+    <div class="kpis">
+      <div class="card kpi"><div class="k">Daraja</div><div class="v" id="pLvl">1</div></div>
+      <div class="card kpi"><div class="k">Streak (kun)</div><div class="v" id="pStreak">0</div></div>
+      <div class="card kpi"><div class="k">O'tilgan darslar</div><div class="v" id="pLessons">0</div><div class="s" id="pLessonsT"></div></div>
+      <div class="card kpi"><div class="k">Xabarlar</div><div class="v" id="pMsgs">0</div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><div class="k mut" style="font-size:12px;text-transform:uppercase;letter-spacing:.06em">So'nggi 7 kun (XP)</div><div class="wk" id="pWeek"></div></div>
+    <div class="card" style="margin-top:16px;max-width:360px">
+      <label for="goalIn">Kunlik maqsad (faollik)</label>
+      <div class="row" style="flex-wrap:nowrap"><input id="goalIn" type="number" min="1" max="100" value="10"><button id="saveSettings" class="gold">Saqlash</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- ADMIN -->
+<section class="view hidden" id="v-admin">
+  <div class="wrap page">
+    <h2>Administrator paneli</h2>
+    <div class="tabs" style="max-width:480px;margin:14px 0 22px">
+      <button class="on" data-at="ov">Umumiy</button>
+      <button data-at="us">Foydalanuvchilar</button>
+      <button data-at="su">Murojaatlar</button>
+    </div>
+    <div id="at-ov"></div>
+    <div id="at-us" class="hidden"></div>
+    <div id="at-su" class="hidden"></div>
+  </div>
+</section>
+
+<!-- AUTH modal -->
+<div class="modal hidden" id="authModal">
+  <div class="mbox">
+    <h3>Kirish</h3>
+    <div class="mut" style="font-size:14px">Hisobingizga kiring yoki yangisini oching.</div>
+    <div class="tabs"><button id="tLogin" class="on">Kirish</button><button id="tReg">Ro'yxatdan o'tish</button></div>
+    <form id="authForm" style="display:flex;flex-direction:column;gap:12px">
       <div><label for="aU">Login</label><input id="aU" autocomplete="username" required minlength="3" maxlength="20"></div>
       <div><label for="aP">Parol</label><input id="aP" type="password" autocomplete="current-password" required minlength="6" maxlength="128"></div>
       <div class="err" id="authErr"></div>
-      <button class="primary" id="authBtn" type="submit">Kirish</button>
+      <button class="gold" id="authBtn" type="submit" style="padding:14px">Kirish</button>
     </form>
+    <button class="ghost sm" data-close="authModal">Yopish</button>
   </div>
 </div>
 
-<div id="app" class="hidden">
-  <div id="stage" style="display:flex;width:100%;height:100%">
-    <aside id="side">
-      <svg id="mascot" viewBox="0 0 120 120">
-        <g id="face" class="neutral">
-          <rect id="pill" x="12" y="26" width="96" height="68" rx="34" fill="#fff" stroke="#ff5a4e" stroke-width="6"/>
-          <ellipse class="eye" cx="42" cy="54" rx="7" ry="9" fill="#111"/>
-          <ellipse class="eye" cx="78" cy="54" rx="7" ry="9" fill="#111"/>
-          <g id="brows" stroke="#111" stroke-width="5" stroke-linecap="round">
-            <line x1="30" y1="38" x2="50" y2="48"/>
-            <line x1="90" y1="38" x2="70" y2="48"/>
-          </g>
-          <path id="mouth" d="M46 70 L74 70" fill="none" stroke="#111" stroke-width="5" stroke-linecap="round"/>
-        </g>
-      </svg>
-      <div id="moodTxt">Boshlaymizmi? Vaqtimni olma.</div>
-
-      <div class="userbox">
-        <div><div class="small">O'quvchi</div><b id="who"></b></div>
-        <button id="logoutBtn">Chiqish</button>
-      </div>
-
-      <div class="statgrid">
-        <div class="glass stat"><div class="v" id="lvl">1</div><div class="k">Daraja</div></div>
-        <div class="glass stat"><div class="v" id="xp">0</div><div class="k">XP</div></div>
-        <div class="glass stat"><div class="v" id="streak">0</div><div class="k">Streak</div></div>
-      </div>
-
-      <div>
-        <div class="small" id="goalTxt">Bugun: 0 / 10 faollik</div>
-        <div class="goalbar"><div id="goalFill"></div></div>
-      </div>
-
-      <div class="glass" style="padding:12px;display:flex;flex-direction:column;gap:10px">
-        <div><label for="goalIn">Kunlik maqsad (faollik)</label>
-          <input id="goalIn" type="number" min="1" max="100" value="10"></div>
-        <button id="saveSettings">Saqlash</button>
-        <button id="speakBtn">🔊 Ovoz: yoqilgan</button>
-        <button id="fxBtn">✨ Effektlar: yoqilgan</button>
-      </div>
-    </aside>
-
-    <div id="main">
-      <header>
-        <button id="menuBtn" aria-label="Menyu">☰</button>
-        <div class="brand">Hoppy</div>
-        <button class="nav on" data-view="tutor">🎬 Dars</button>
-        <button class="nav" data-view="stats">📊 Statistika</button>
-      </header>
-
-      <section class="view" id="v-tutor">
-        <div id="modes"></div>
-        <div class="row">
-          <select id="model" style="max-width:260px"></select>
-          <button id="clearChat">Ekranni tozalash</button>
-        </div>
-        <div id="chat" class="glass"></div>
-        <form id="composer">
-          <button id="mic" type="button" title="Gapirish">🎤</button>
-          <textarea id="inp" rows="1" placeholder="Yozing yoki 🎤 bosib gapiring (Enter - yuborish)"></textarea>
-          <button id="send" class="primary" type="submit">Yuborish</button>
-        </form>
-      </section>
-
-      <section class="view scroll hidden" id="v-stats">
-        <div class="kpis">
-          <div class="glass"><div class="small">Daraja</div><div class="v" id="stLvl">1</div></div>
-          <div class="glass"><div class="small">Streak (kun)</div><div class="v" id="stStreak">0</div></div>
-          <div class="glass"><div class="small">Yuborilgan xabarlar</div><div class="v" id="stMsgs">0</div></div>
-        </div>
-        <div class="glass" style="padding:16px">
-          <h3 style="margin-top:0">So'nggi 7 kun (XP)</h3>
-          <div class="weekbox" id="week"></div>
-        </div>
-        <div class="small">XP faqat haqiqiy harakat uchun beriladi: ustoz bilan xabar almashish (kuniga 30 marta).</div>
-      </section>
+<!-- PAY modal -->
+<div class="modal hidden" id="payModal">
+  <div class="mbox">
+    <h3>To'lov qiling: 150 000 so'm</h3>
+    <div class="mut" id="payLead">Kursga to'liq kirish uchun to'lov qiling.</div>
+    <div class="steps">
+      <div class="step"><b>1</b><div>150 000 so'mni quyidagi kartaga o'tkazing.<div class="cardbox" id="payCard">Rekvizitlar "Murojaat" bo'limida beriladi</div><div class="mut" id="payHolder" style="font-size:13px;margin-top:6px"></div></div></div>
+      <div class="step"><b>2</b><div>"Murojaat" bo'limiga o'ting va chek rasmini yuboring.</div></div>
+      <div class="step"><b>3</b><div>Administrator tekshiradi, kursni ochadi va sizga xabar yozadi.</div></div>
     </div>
+    <button class="gold" id="goSupport" style="padding:14px">Murojaatga o'tish</button>
+    <button class="ghost sm" data-close="payModal">Yopish</button>
+  </div>
+</div>
+
+<!-- Admin chat view modal -->
+<div class="modal hidden" id="chatModal">
+  <div class="mbox wide">
+    <h3 id="cmTitle">Suhbat</h3>
+    <select id="cmMode"></select>
+    <div class="thread" id="cmBody" style="max-height:50vh"></div>
+    <button class="ghost sm" data-close="chatModal">Yopish</button>
   </div>
 </div>
 
@@ -663,31 +1337,27 @@ function el(tag, cls, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
+const fmt = n => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 
-const MOUTH = {
-  happy: "M42 66 Q60 84 78 66", proud: "M42 66 Q60 88 78 66", neutral: "M46 70 L74 70",
-  angry: "M42 80 Q60 62 78 80", shout: "M40 68 Q60 96 80 68 Q60 74 40 68",
-  talk1: "M44 64 Q60 96 76 64", talk2: "M46 68 Q60 74 74 68"
-};
 const LABEL = {
-  happy: "Bo'ldi, yomon emas 🙂", proud: "Hm, to'g'ri yozibsan 🌟", neutral: "Boshlaymizmi? Vaqtimni olma.",
-  angry: "Yana xato! 😠", shout: "Miyangni ishlat!!!", talking: "Ustoz gapiryapti... 💬"
-};
-const MODE_LABELS = {
-  prompt: "1. Prompt (0 dan)", video: "2. Video yasash", flow: "3. Flow", arena: "4. Arena"
+  happy: "Bo'ldi, yomon emas", proud: "Mana endi to'g'ri", neutral: "Boshlaymizmi? Vaqtimni olma.",
+  angry: "Yana xato qilding!", shout: "Miyangni ishlat!", talking: "Ustoz gapiryapti..."
 };
 const INTRO = {
-  prompt: "Men Hoppy, ustozing. Avval prompt nima ekanini bilib ol. Tayyor bo'lsang 'boshlaymiz' deb yoz. Xato qilsang, ayamayman.",
-  video: "Prompt yozishni bilmasang bu yerga kelma. Bilsang, 'video prompt o'rgat' deb yoz.",
-  flow: "Flow bilan video yasaymiz. Oldingi bosqichlarni o'tgan bo'lishing kerak. 'Flowni boshlaymiz' deb yoz.",
-  arena: "Arena sayti orqali modellarni solishtiramiz. 'Boshlaymiz' deb yoz."
+  ai: "Men Hoppy, ustozing. Birinchi bosqich: AI bilan to'g'ri ishlash. 'Boshlaymiz' deb yoz. Eslatib qo'yaman: xato qilsang, ayamayman.",
+  prompt: "Prompt yozishni noldan o'rgatamiz. Tayyor bo'lsang 'boshlaymiz' deb yoz.",
+  video: "Video prompt bosqichi. Prompt yozishni bilmasang bu yerga kelma. Bilsang 'boshlaymiz' deb yoz.",
+  flow: "Flow bosqichi. Oldingi bosqichlarni o'tgan bo'lishing kerak. 'Boshlaymiz' deb yoz.",
+  arena: "Arena bosqichi. 'Boshlaymiz' deb yoz."
 };
+const MODE_NAME = {ai: "AI bilan ishlash", prompt: "Prompt yozish", video: "Video prompt", flow: "Flow", arena: "Arena"};
 
-let user = null, mode = localStorage.getItem('hoppy_mode') || 'prompt';
+let user = null, cfg = {price: 150000, card: '', holder: '', free: 3, lessons: 29};
+let mode = localStorage.getItem('hoppy_mode') || 'ai';
+if (!MODE_NAME[mode]) mode = 'ai';
 let fx = localStorage.getItem('hoppy_fx') !== '0', speakOn = localStorage.getItem('hoppy_speak') !== '0';
-let busy = false, curMood = 'neutral', talkTimer = null, actx = null, audio = null;
-let authMode = 'login';
-if (!MODE_LABELS[mode]) mode = 'prompt';
+let busy = false, curMood = 'neutral', audio = null, actx = null, authMode = 'login';
+let curr = [], lastUnread = 0, lastPaid = null, pollT = null, adminThread = null, curView = 'home';
 
 async function api(path, body) {
   const r = await fetch(path, {
@@ -697,37 +1367,54 @@ async function api(path, body) {
   });
   let j = {};
   try { j = await r.json(); } catch (e) {}
-  if (r.status === 401) { user = null; showAuth(); throw new Error('login'); }
+  if (r.status === 401) { onLoggedOut(); openAuth(); throw new Error('login'); }
+  if (r.status === 402) { openPay(true); throw new Error('paywall'); }
   if (!r.ok) throw new Error(j.error || 'Xato yuz berdi');
   return j;
 }
-
 function toast(msg, bad) {
   const t = el('div', 'toast' + (bad ? ' bad' : ''), msg);
   document.body.appendChild(t);
-  setTimeout(() => t.remove(), 2600);
+  setTimeout(() => t.remove(), 3200);
 }
-
-function beep(freq, dur, type, vol) {
+function beep(f, d, type, v) {
   if (!fx) return;
   try {
     actx = actx || new (window.AudioContext || window.webkitAudioContext)();
     const o = actx.createOscillator(), g = actx.createGain();
-    o.type = type; o.frequency.value = freq;
-    g.gain.setValueAtTime(vol, actx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + dur);
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(v, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + d);
     o.connect(g).connect(actx.destination);
-    o.start(); o.stop(actx.currentTime + dur);
+    o.start(); o.stop(actx.currentTime + d);
   } catch (e) {}
 }
+function show(id) { $(id).classList.remove('hidden'); }
+function hide(id) { $(id).classList.add('hidden'); }
 
-// ---------- Ovoz: serverdan tiniq o'zbek ovozi ----------
+// ---------- Navigatsiya ----------
+function go(v) {
+  if (v !== 'home' && !user) { openAuth(); return; }
+  if (v === 'admin' && !(user && user.admin)) return;
+  curView = v;
+  document.querySelectorAll('.view').forEach(x => x.classList.toggle('hidden', x.id !== 'v-' + v));
+  document.querySelectorAll('.navb').forEach(b => b.classList.toggle('on', b.dataset.go === v));
+  $('links').classList.remove('open');
+  window.scrollTo(0, 0);
+  if (v === 'learn') loadLearn();
+  if (v === 'support') loadSupport();
+  if (v === 'profile') loadProfile();
+  if (v === 'admin') loadAdmin();
+}
+
+// ---------- Ovoz ----------
+function stopTalk() { $('teacher').classList.remove('talking'); setMood(curMood, true); }
+function startTalk() { $('teacher').classList.add('talking'); $('moodTxt').textContent = LABEL.talking; $('moodTxt').className = ''; }
 function stopSpeech() {
   if (audio) { audio.pause(); audio = null; }
   if ('speechSynthesis' in window) speechSynthesis.cancel();
   stopTalk();
 }
-
 function browserSay(text) {
   if (!('speechSynthesis' in window)) return;
   const u = new SpeechSynthesisUtterance(text);
@@ -735,16 +1422,11 @@ function browserSay(text) {
   u.onstart = startTalk; u.onend = stopTalk; u.onerror = stopTalk;
   speechSynthesis.speak(u);
 }
-
 async function say(text) {
   if (!speakOn || !text) return;
   stopSpeech();
   try {
-    const r = await fetch('/api/tts', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({text})
-    });
+    const r = await fetch('/api/tts', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text})});
     if (!r.ok) throw new Error('tts');
     const url = URL.createObjectURL(await r.blob());
     audio = new Audio(url);
@@ -752,38 +1434,21 @@ async function say(text) {
     audio.onended = () => { stopTalk(); URL.revokeObjectURL(url); };
     audio.onerror = stopTalk;
     await audio.play();
-  } catch (e) {
-    browserSay(text);
-  }
+  } catch (e) { browserSay(text); }
 }
-
-function startTalk() {
-  $('face').setAttribute('class', 'talking');
-  $('moodTxt').textContent = LABEL.talking; $('moodTxt').className = '';
-  let t = 0;
-  clearInterval(talkTimer);
-  talkTimer = setInterval(() => $('mouth').setAttribute('d', (t++ % 2) ? MOUTH.talk1 : MOUTH.talk2), 140);
-}
-function stopTalk() { clearInterval(talkTimer); talkTimer = null; setMood(curMood); }
-
-function setMood(m) {
+function setMood(m, quiet) {
   curMood = m;
-  $('face').setAttribute('class', m);
+  $('avatar').className = 'avatar ' + m;
   $('moodTxt').textContent = LABEL[m] || LABEL.neutral;
   $('moodTxt').className = (m === 'angry' || m === 'shout') ? 'red' : '';
-  if (!talkTimer) $('mouth').setAttribute('d', MOUTH[m] || MOUTH.neutral);
-  if (m === 'angry' || m === 'shout') {
-    if (fx) {
-      const st = $('stage'); st.classList.remove('shake'); void st.offsetWidth; st.classList.add('shake');
-      if (m === 'shout') { const f = $('flash'); f.classList.remove('go'); void f.offsetWidth; f.classList.add('go'); }
-      beep(m === 'shout' ? 55 : 70, 0.5, 'square', 0.15);
-    }
+  if (!quiet && (m === 'angry' || m === 'shout') && fx) {
+    if (m === 'shout') { const f = $('flash'); f.classList.remove('go'); void f.offsetWidth; f.classList.add('go'); }
+    beep(m === 'shout' ? 55 : 70, 0.5, 'square', 0.15);
   }
 }
 
 // ---------- Auth ----------
-function showAuth() { $('auth').classList.remove('hidden'); $('app').classList.add('hidden'); }
-
+function openAuth() { show('authModal'); setTimeout(() => $('aU').focus(), 50); }
 function setAuthMode(m) {
   authMode = m;
   $('tLogin').classList.toggle('on', m === 'login');
@@ -792,75 +1457,119 @@ function setAuthMode(m) {
   $('aP').autocomplete = m === 'login' ? 'current-password' : 'new-password';
   $('authErr').textContent = '';
 }
-
 async function submitAuth(e) {
   e.preventDefault();
   $('authErr').textContent = '';
   $('authBtn').disabled = true;
   try {
-    const j = await api(authMode === 'login' ? '/api/login' : '/api/register',
-      {username: $('aU').value.trim(), password: $('aP').value});
+    const j = await api(authMode === 'login' ? '/api/login' : '/api/register', {username: $('aU').value.trim(), password: $('aP').value});
     $('aP').value = '';
-    enter(j.user);
+    hide('authModal');
+    onLoggedIn(j.user);
+    go('learn');
   } catch (err) {
     $('authErr').textContent = err.message === 'login' ? '' : err.message;
-  } finally {
-    $('authBtn').disabled = false;
-  }
+  } finally { $('authBtn').disabled = false; }
 }
-
+function onLoggedIn(u) {
+  user = u;
+  $('loginBtn').classList.add('hidden');
+  $('logoutBtn').classList.remove('hidden');
+  $('navAdmin').classList.toggle('hidden', !u.admin);
+  lastUnread = 0; lastPaid = u.paid;
+  clearInterval(pollT);
+  pollT = setInterval(poll, 12000);
+  poll();
+}
+function onLoggedOut() {
+  user = null;
+  clearInterval(pollT);
+  stopSpeech();
+  $('loginBtn').classList.remove('hidden');
+  $('logoutBtn').classList.add('hidden');
+  $('navAdmin').classList.add('hidden');
+  ['bSup', 'bAdm'].forEach(b => hide(b));
+  go('home');
+}
 async function logout() {
   try { await api('/api/logout', {}); } catch (e) {}
-  user = null;
-  stopSpeech();
-  $('chat').innerHTML = '';
-  showAuth();
+  onLoggedOut();
 }
 
-function enter(u) {
-  user = u;
-  $('who').textContent = u.username;
-  $('auth').classList.add('hidden');
-  $('app').classList.remove('hidden');
-  loadAll();
-}
-
-async function loadAll() {
+// ---------- Bildirishnoma ----------
+async function poll() {
+  if (!user) return;
   try {
-    await Promise.all([loadModels(), loadStats(), loadHistory()]);
-  } catch (e) {
-    if (e.message !== 'login') toast(e.message, true);
-  }
+    const r = await fetch('/api/notify');
+    const j = await r.json();
+    const badge = j.admin ? $('bAdm') : $('bSup');
+    badge.textContent = j.unread;
+    badge.classList.toggle('hidden', !j.unread);
+    if (j.unread > lastUnread) {
+      beep(880, 0.25, 'sine', 0.2);
+      if (j.admin) toast('Yangi murojaat: ' + (j.who || ''));
+      else toast('Administratordan yangi xabar');
+      if (curView === 'support' && !j.admin) loadSupport();
+      if (curView === 'admin' && j.admin) loadAdmin();
+    }
+    lastUnread = j.unread;
+    if (lastPaid === false && j.paid) { toast("To'lov tasdiqlandi! Kursga to'liq kirish ochildi."); beep(660, 0.4, 'sine', 0.2); }
+    lastPaid = j.paid;
+    if (user) user.paid = j.paid;
+  } catch (e) {}
+}
+
+// ---------- To'lov ----------
+function openPay(limit) {
+  $('payLead').textContent = limit
+    ? "Bepul sinov tugadi. Davom etish uchun to'lov qiling."
+    : "Kursga to'liq kirish uchun to'lov qiling.";
+  $('payCard').textContent = cfg.card || "Rekvizitlar \"Murojaat\" bo'limida beriladi";
+  $('payHolder').textContent = cfg.holder || '';
+  show('payModal');
 }
 
 // ---------- Dars ----------
-function renderModes() {
-  const box = $('modes');
+async function loadLearn() {
+  try { await Promise.all([loadModels(), loadCurriculum(), loadHistory(), loadStats()]); }
+  catch (e) { if (!['login', 'paywall'].includes(e.message)) toast(e.message, true); }
+}
+async function loadCurriculum() {
+  const j = await api('/api/curriculum');
+  curr = j.modules;
+  const box = $('curr');
   box.innerHTML = '';
-  Object.keys(MODE_LABELS).forEach(k => {
-    const b = el('button', mode === k ? 'on' : '', MODE_LABELS[k]);
-    b.onclick = () => { mode = k; localStorage.setItem('hoppy_mode', k); stopSpeech(); renderModes(); loadHistory(); };
-    box.appendChild(b);
+  curr.forEach((m, i) => {
+    const d = el('div', 'mod' + (m.key === mode ? ' on' : ''));
+    const h = el('div', 'mh');
+    h.append(el('div', 'mn', '0' + (i + 1)), el('div', 'mt', m.title), el('div', 'mp', m.done + '/' + m.lessons.length));
+    h.onclick = () => { mode = m.key; localStorage.setItem('hoppy_mode', mode); stopSpeech(); loadCurriculum(); loadHistory(); };
+    d.appendChild(h);
+    if (m.key === mode) {
+      const ls = el('div', 'ls');
+      m.lessons.forEach((t, k) => {
+        const r = el('div', k < m.done ? 'd' : (k === m.done ? 'c' : ''));
+        r.append(el('span', '', k < m.done ? '✓' : (k === m.done ? '▶' : '○')), el('span', '', t));
+        ls.appendChild(r);
+      });
+      d.appendChild(ls);
+    }
+    box.appendChild(d);
   });
 }
-
 function addBubble(role, text, angry) {
   const d = el('div', 'msg ' + (role === 'user' ? 'user' : 'bot') + (angry ? ' angry' : ''), text);
   $('chat').appendChild(d);
   return d;
 }
-
 function scrollChat() { const c = $('chat'); c.scrollTop = c.scrollHeight; }
-
 async function loadHistory() {
-  renderModes();
   const j = await api('/api/history?mode=' + encodeURIComponent(mode));
   $('chat').innerHTML = '';
   if (!j.messages.length) addBubble('bot', INTRO[mode]);
   j.messages.forEach(m => addBubble(m.role === 'user' ? 'user' : 'bot', m.content));
   scrollChat();
 }
-
 async function loadModels() {
   const sel = $('model');
   const j = await api('/api/models');
@@ -868,13 +1577,12 @@ async function loadModels() {
   (j.models || []).forEach(m => sel.appendChild(new Option(m, m)));
   if (!sel.options.length) sel.appendChild(new Option(j.error || 'Model topilmadi', ''));
 }
-
 function parseTags(full) {
   const mood = (full.match(/\[mood:(\w+)\]/) || [])[1] || null;
-  const clean = full.replace(/\[(?:mood|score):[^\]]*\]/g, '').trim();
-  return {mood, clean};
+  const next = /\[next\]/.test(full);
+  const clean = full.replace(/\[(?:mood|score|next)[^\]]*\]/g, '').replace(/\[[a-z:]*$/, '').trim();
+  return {mood, next, clean};
 }
-
 async function sendChat() {
   const inp = $('inp');
   const text = inp.value.trim();
@@ -882,25 +1590,21 @@ async function sendChat() {
   busy = true; $('send').disabled = true;
   stopSpeech();
   inp.value = '';
-  addBubble('user', text);
+  const ub = addBubble('user', text);
   const bot = addBubble('bot', '...');
   scrollChat();
-  setMood('neutral');
-
-  let full = '';
+  setMood('neutral', true);
+  let full = '', blocked = false;
   try {
     const r = await fetch('/api/chat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({message: text, mode, model: $('model').value})
     });
-    if (r.status === 401) { user = null; showAuth(); throw new Error('login'); }
-    if (!r.ok) {
-      let j = {}; try { j = await r.json(); } catch (e) {}
-      throw new Error(j.error || 'Xato yuz berdi');
-    }
+    if (r.status === 401) { onLoggedOut(); openAuth(); throw new Error('login'); }
+    if (r.status === 402) { blocked = true; throw new Error('paywall'); }
+    if (!r.ok) { let j = {}; try { j = await r.json(); } catch (e) {} throw new Error(j.error || 'Xato yuz berdi'); }
     const gained = +(r.headers.get('X-Xp') || 0);
-    if (gained) toast(`+${gained} XP`);
+    if (gained) toast('+' + gained + ' XP');
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     while (true) {
@@ -911,14 +1615,15 @@ async function sendChat() {
       scrollChat();
     }
   } catch (err) {
-    if (err.message !== 'login') { full = '[mood:angry] Xato: ' + err.message; }
+    if (blocked) { ub.remove(); bot.remove(); inp.value = text; openPay(true); busy = false; $('send').disabled = false; return; }
+    if (err.message !== 'login') full = '[mood:angry] Xato: ' + err.message;
   }
-
-  const {mood, clean} = parseTags(full);
+  const {mood, next, clean} = parseTags(full);
   bot.textContent = clean || '...';
   if (mood === 'angry' || mood === 'shout') bot.classList.add('angry');
   setMood(mood || 'neutral');
   say(clean);
+  if (next) { toast("Dars o'tildi! +20 XP"); loadCurriculum().catch(() => {}); }
   busy = false; $('send').disabled = false;
   loadStats().catch(() => {});
   inp.focus();
@@ -927,113 +1632,311 @@ async function sendChat() {
 // ---------- Statistika ----------
 function lastDays(n) {
   const out = [];
-  for (let i = n - 1; i >= 0; i--) {
-    const d = new Date(); d.setDate(d.getDate() - i);
-    out.push(d.toISOString().slice(0, 10));
-  }
+  for (let i = n - 1; i >= 0; i--) { const d = new Date(); d.setDate(d.getDate() - i); out.push(d.toISOString().slice(0, 10)); }
   return out;
 }
-
+function bars(box, map, unit) {
+  box.innerHTML = '';
+  const max = Math.max(5, ...Object.values(map), 1);
+  lastDays(7).forEach(d => {
+    const c = el('div'), b = el('i');
+    b.style.height = Math.max(4, (map[d] || 0) / max * 100) + '%';
+    b.title = d + ': ' + (map[d] || 0) + ' ' + unit;
+    c.append(el('span', '', String(map[d] || 0)), b, el('span', '', d.slice(5)));
+    box.appendChild(c);
+  });
+}
 async function loadStats() {
   const s = await api('/api/stats');
-  $('lvl').textContent = s.level;
-  $('xp').textContent = s.xp;
-  $('streak').textContent = s.streak;
+  $('lvl').textContent = s.level; $('xp').textContent = s.xp; $('streak').textContent = s.streak;
   const pct = Math.min(100, Math.round(s.today / s.goal * 100));
   $('goalFill').style.width = pct + '%';
-  $('goalTxt').textContent = `Bugun: ${s.today} / ${s.goal} faollik`;
-  $('stLvl').textContent = s.level;
-  $('stStreak').textContent = s.streak;
-  $('stMsgs').textContent = s.messages;
+  $('goalTxt').textContent = 'Bugun: ' + s.today + ' / ' + s.goal + ' faollik';
   $('goalIn').value = s.goal;
+  return s;
+}
+async function loadProfile() {
+  try {
+    const s = await loadStats();
+    $('pLvl').textContent = s.level; $('pStreak').textContent = s.streak;
+    $('pLessons').textContent = s.lessons_done; $('pLessonsT').textContent = 'jami ' + s.lessons_total + ' ta darsdan';
+    $('pMsgs').textContent = s.messages;
+    bars($('pWeek'), Object.fromEntries(s.weekly.map(w => [w.day, w.xp])), 'XP');
+    $('payState').textContent = user && user.paid ? "Kursga to'liq kirish: ochiq ✓" : "Hozir bepul sinov rejimidasiz. To'liq kirish uchun 150 000 so'm to'lang.";
+  } catch (e) { if (!['login', 'paywall'].includes(e.message)) toast(e.message, true); }
+}
 
-  const map = Object.fromEntries(s.weekly.map(w => [w.day, w.xp]));
-  const max = Math.max(10, ...Object.values(map));
-  const wk = $('week');
-  wk.innerHTML = '';
-  lastDays(7).forEach(d => {
-    const b = el('div', 'bar');
-    b.style.height = Math.max(4, (map[d] || 0) / max * 100) + '%';
-    b.title = `${d}: ${map[d] || 0} XP`;
-    wk.appendChild(b);
+// ---------- Murojaat ----------
+function renderThread(box, msgs, meSender) {
+  box.innerHTML = '';
+  if (!msgs.length) box.appendChild(el('div', 'empty', 'Hali xabar yo\'q. Birinchi bo\'lib yozing.'));
+  msgs.forEach(m => {
+    const b = el('div', 'sb ' + (m.sender === meSender ? 'me' : 'other'));
+    if (m.text) b.appendChild(el('div', '', m.text));
+    if (m.has_img) {
+      const im = el('img'); im.src = '/api/support/img/' + m.id; im.alt = 'chek';
+      im.onclick = () => window.open(im.src, '_blank');
+      b.appendChild(im);
+    }
+    b.appendChild(el('small', '', m.created.replace('T', ' ').slice(0, 16)));
+    box.appendChild(b);
   });
+  box.scrollTop = box.scrollHeight;
+}
+async function loadSupport() {
+  try {
+    const j = await api('/api/support');
+    renderThread($('supThread'), j.messages, 'user');
+    lastUnread = 0; hide('bSup');
+  } catch (e) { if (!['login', 'paywall'].includes(e.message)) toast(e.message, true); }
+}
+async function sendSupport(e) {
+  e.preventDefault();
+  const text = $('supText').value.trim(), f = $('supFile').files[0];
+  if (!text && !f) return;
+  const fd = new FormData();
+  fd.append('text', text);
+  if (f) fd.append('file', f);
+  try {
+    const r = await fetch('/api/support', {method: 'POST', body: fd});
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) { onLoggedOut(); openAuth(); return; }
+    if (!r.ok) throw new Error(j.error || 'Xato');
+    $('supText').value = ''; $('supFile').value = ''; $('fileName').textContent = '';
+    loadSupport();
+  } catch (err) { toast(err.message, true); }
+}
+
+// ---------- Admin ----------
+function kpi(k, v, s) {
+  const d = el('div', 'card kpi');
+  d.append(el('div', 'k', k), el('div', 'v', String(v)), el('div', 's', s || ''));
+  return d;
+}
+async function loadAdmin() {
+  const active = document.querySelector('[data-at].on').dataset.at;
+  try {
+    if (active === 'ov') await adminOverview();
+    if (active === 'us') await adminUsers();
+    if (active === 'su') await adminSupport();
+  } catch (e) { if (!['login', 'paywall'].includes(e.message)) toast(e.message, true); }
+}
+async function adminOverview() {
+  const o = await api('/api/admin/overview');
+  const box = $('at-ov');
+  box.innerHTML = '';
+  const k = el('div', 'kpis');
+  const okp = o.ai_total ? Math.round(o.ai_ok / o.ai_total * 100) : 0;
+  k.append(
+    kpi("Foydalanuvchilar", o.users, 'bugun yangi: ' + o.new_today),
+    kpi("To'laganlar", o.paid, 'taxminiy tushum: ' + fmt(o.revenue) + " so'm"),
+    kpi('Bugun faol', o.active_today, 'kirib dars qilganlar'),
+    kpi('Murojaat (o\'qilmagan)', o.unread, 'javob kutayotgan xabarlar'),
+    kpi('Xabarlar', o.msgs_total, 'bugun: ' + o.msgs_today),
+    kpi("O'tilgan darslar", o.lessons_passed, 'hamma o\'quvchilar bo\'yicha'),
+    kpi('AI so\'rovlari', o.ai_total, 'bugun: ' + o.ai_today),
+    kpi('AI muvaffaqiyati', okp + '%', 'xato: ' + (o.ai_total - o.ai_ok)),
+    kpi('AI javob tezligi', (o.ai_avg_ms / 1000).toFixed(1) + ' s', "o'rtacha, muvaffaqiyatli so'rovlar")
+  );
+  box.appendChild(k);
+  const two = el('div', 'grid3'); two.style.marginTop = '16px';
+  const c1 = el('div', 'card'); c1.append(el('div', 'mut', "AI so'rovlari (7 kun)")); const w1 = el('div', 'wk'); c1.appendChild(w1);
+  const c2 = el('div', 'card'); c2.append(el('div', 'mut', "Yangi foydalanuvchilar (7 kun)")); const w2 = el('div', 'wk'); c2.appendChild(w2);
+  two.append(c1, c2); box.appendChild(two);
+  bars(w1, o.ai_days, "so'rov"); bars(w2, o.new_days, 'kishi');
+  const c3 = el('div', 'card scrollx'); c3.style.marginTop = '16px';
+  c3.appendChild(el('div', 'mut', 'AI modellar bo\'yicha'));
+  const t = el('table');
+  t.innerHTML = '<tr><th>Model</th><th>So\'rov</th><th>Muvaffaqiyatli</th><th>O\'rtacha, ms</th></tr>';
+  if (!o.models.length) { const r = el('tr'); const td = el('td', '', "Hali ma'lumot yo'q"); td.colSpan = 4; r.appendChild(td); t.appendChild(r); }
+  o.models.forEach(m => {
+    const r = el('tr');
+    [m.model, m.n, m.ok, m.ms].forEach(v => r.appendChild(el('td', '', String(v))));
+    t.appendChild(r);
+  });
+  c3.appendChild(t); box.appendChild(c3);
+  const b = $('bAdm'); b.textContent = o.unread; b.classList.toggle('hidden', !o.unread);
+}
+async function adminUsers() {
+  const j = await api('/api/admin/users');
+  const box = $('at-us');
+  box.innerHTML = '';
+  const inp = el('input'); inp.placeholder = 'Login bo\'yicha qidirish...'; inp.style.maxWidth = '320px'; inp.style.marginBottom = '14px';
+  box.appendChild(inp);
+  const wrap = el('div', 'card scrollx');
+  const t = el('table');
+  t.innerHTML = "<tr><th>Login</th><th>Ro'yxatdan</th><th>XP</th><th>Streak</th><th>Darslar</th><th>Xabar</th><th>Holat</th><th></th></tr>";
+  const rows = [];
+  j.users.forEach(u => {
+    const r = el('tr');
+    r.dataset.n = u.username.toLowerCase();
+    r.append(el('td', '', u.username), el('td', '', u.created.slice(0, 10)), el('td', '', String(u.xp)), el('td', '', String(u.streak)), el('td', '', String(u.lessons)), el('td', '', String(u.msgs)));
+    const st = el('td'); st.appendChild(el('span', 'tag ' + (u.paid ? 'ok' : 'no'), u.paid ? "To'lagan" : 'Bepul'));
+    const ac = el('td'); ac.style.whiteSpace = 'nowrap';
+    const pb = el('button', 'sm ' + (u.paid ? '' : 'gold'), u.paid ? 'Yopish' : 'Ochish');
+    pb.onclick = async () => {
+      if (u.paid && !confirm(u.username + ' uchun kirishni yopasizmi?')) return;
+      try { await api('/api/admin/users/' + u.id + '/paid', {paid: !u.paid}); adminUsers(); toast(u.paid ? 'Yopildi' : 'Kurs ochildi'); }
+      catch (e) { toast(e.message, true); }
+    };
+    const cb = el('button', 'sm', 'Suhbat'); cb.style.marginLeft = '6px'; cb.onclick = () => openChatModal(u);
+    const mb = el('button', 'sm', u.unread ? 'Xabar (' + u.unread + ')' : 'Xabar'); mb.style.marginLeft = '6px';
+    mb.onclick = () => { adminThread = u.id; switchAdminTab('su'); };
+    ac.append(pb, cb, mb);
+    r.append(st, ac);
+    t.appendChild(r); rows.push(r);
+  });
+  if (!j.users.length) { const r = el('tr'); const td = el('td', '', "Hali foydalanuvchi yo'q"); td.colSpan = 8; r.appendChild(td); t.appendChild(r); }
+  inp.oninput = () => rows.forEach(r => r.classList.toggle('hidden', !r.dataset.n.includes(inp.value.toLowerCase())));
+  wrap.appendChild(t); box.appendChild(wrap);
+}
+async function openChatModal(u) {
+  $('cmTitle').textContent = u.username + ' suhbatlari';
+  const sel = $('cmMode'); sel.innerHTML = '';
+  Object.keys(MODE_NAME).forEach(k => sel.appendChild(new Option(MODE_NAME[k], k)));
+  const loadIt = async () => {
+    try {
+      const j = await api('/api/admin/chats/' + u.id + '?mode=' + sel.value);
+      const b = $('cmBody'); b.innerHTML = '';
+      if (!j.messages.length) b.appendChild(el('div', 'empty', 'Suhbat yo\'q'));
+      j.messages.forEach(m => {
+        const d = el('div', 'sb ' + (m.role === 'user' ? 'me' : 'other'));
+        d.append(el('div', '', m.content), el('small', '', m.created.replace('T', ' ').slice(0, 16)));
+        b.appendChild(d);
+      });
+      b.scrollTop = b.scrollHeight;
+    } catch (e) { toast(e.message, true); }
+  };
+  sel.onchange = loadIt;
+  show('chatModal'); loadIt();
+}
+async function adminSupport() {
+  const j = await api('/api/admin/support');
+  const box = $('at-su');
+  box.innerHTML = '';
+  const two = el('div', 'two');
+  const list = el('div', 'tl'), pane = el('div');
+  if (!j.threads.length) list.appendChild(el('div', 'empty', "Hali murojaat yo'q"));
+  j.threads.forEach(t => {
+    const d = el('div', 'ti' + (t.id === adminThread ? ' on' : ''));
+    const b = el('b'); b.append(el('span', '', t.username));
+    if (t.unread) b.appendChild(el('span', 'badge', String(t.unread)));
+    if (t.unread) b.lastChild.style.position = 'static';
+    d.append(b, el('span', '', t.last_text || '📎 chek'));
+    d.onclick = () => { adminThread = t.id; adminSupport(); };
+    list.appendChild(d);
+  });
+  two.append(list, pane); box.appendChild(two);
+  if (adminThread) {
+    const m = await api('/api/admin/support/' + adminThread);
+    const head = el('div', 'row'); head.style.marginBottom = '10px';
+    head.append(el('b', '', m.username), el('span', 'tag ' + (m.paid ? 'ok' : 'no'), m.paid ? "To'lagan" : 'Bepul'));
+    const pb = el('button', 'sm ' + (m.paid ? '' : 'gold'), m.paid ? 'Kirishni yopish' : "To'lovni tasdiqlash (kursni ochish)");
+    pb.onclick = async () => {
+      try { await api('/api/admin/users/' + adminThread + '/paid', {paid: !m.paid}); toast(m.paid ? 'Yopildi' : 'Kurs ochildi'); adminSupport(); }
+      catch (e) { toast(e.message, true); }
+    };
+    head.appendChild(pb);
+    const th = el('div', 'thread'); th.style.height = '400px';
+    renderThread(th, m.messages, 'admin');
+    const f = el('form', 'row'); f.style.cssText = 'flex-wrap:nowrap;margin-top:10px';
+    const ti = el('input'); ti.placeholder = 'Javob yozing...'; ti.maxLength = 1500;
+    const sb = el('button', 'gold', 'Yuborish'); sb.type = 'submit';
+    f.append(ti, sb);
+    f.onsubmit = async e => {
+      e.preventDefault();
+      if (!ti.value.trim()) return;
+      try { await api('/api/admin/support/' + adminThread, {text: ti.value}); adminSupport(); }
+      catch (err) { toast(err.message, true); }
+    };
+    pane.append(head, th, f);
+    const b = $('bAdm'); const left = (+b.textContent || 0);
+    poll();
+  } else {
+    pane.appendChild(el('div', 'empty', "Chapdan murojaatni tanlang"));
+  }
+}
+function switchAdminTab(t) {
+  document.querySelectorAll('[data-at]').forEach(b => b.classList.toggle('on', b.dataset.at === t));
+  ['ov', 'us', 'su'].forEach(x => $('at-' + x).classList.toggle('hidden', x !== t));
+  loadAdmin();
 }
 
 // ---------- Mikrofon ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null, recording = false;
 if (SR) {
-  rec = new SR();
-  rec.lang = 'uz-UZ';
-  rec.interimResults = false;
+  rec = new SR(); rec.lang = 'uz-UZ'; rec.interimResults = false;
   rec.onresult = e => { $('inp').value = e.results[0][0].transcript; sendChat(); };
   rec.onend = () => { recording = false; $('mic').classList.remove('rec'); };
 }
 
-// ---------- Boshqaruv ----------
+// ---------- Ulash ----------
 function bindUI() {
+  document.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
+  document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => hide(b.dataset.close));
+  document.querySelectorAll('.modal').forEach(m => m.addEventListener('mousedown', e => { if (e.target === m) m.classList.add('hidden'); }));
+  document.querySelectorAll('[data-at]').forEach(b => b.onclick = () => switchAdminTab(b.dataset.at));
+  $('loginBtn').onclick = () => { setAuthMode('login'); openAuth(); };
+  $('logoutBtn').onclick = logout;
   $('tLogin').onclick = () => setAuthMode('login');
   $('tReg').onclick = () => setAuthMode('register');
   $('authForm').addEventListener('submit', submitAuth);
-  $('logoutBtn').onclick = logout;
-
+  $('menuBtn').onclick = () => $('links').classList.toggle('open');
+  ['payHero', 'payBtn', 'payInfo'].forEach(i => $(i).onclick = () => openPay(false));
+  $('goSupport').onclick = () => { hide('payModal'); go('support'); };
+  $('buyMsg').onclick = () => { $('supText').value = "Salom! Kursni sotib olmoqchiman."; $('supText').focus(); };
+  $('supForm').addEventListener('submit', sendSupport);
+  $('supFile').onchange = () => { const f = $('supFile').files[0]; $('fileName').textContent = f ? 'Tanlandi: ' + f.name : ''; };
   $('composer').addEventListener('submit', e => { e.preventDefault(); sendChat(); });
-  $('inp').addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
-  });
+  $('inp').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); } });
   $('mic').onclick = () => {
     if (!rec) { toast("Bu brauzerda mikrofon yo'q. Chrome ishlating.", true); return; }
     if (recording) { rec.stop(); return; }
     recording = true; $('mic').classList.add('rec'); rec.start();
   };
-
-  $('clearChat').onclick = () => {
-    $('chat').innerHTML = '';
-    addBubble('bot', INTRO[mode]);
-  };
-
-  document.querySelectorAll('.nav').forEach(b => b.onclick = () => {
-    document.querySelectorAll('.nav').forEach(x => x.classList.toggle('on', x === b));
-    ['tutor', 'stats'].forEach(v => $('v-' + v).classList.toggle('hidden', v !== b.dataset.view));
-    if (b.dataset.view === 'stats') loadStats().catch(() => {});
-    $('side').classList.remove('open');
-  });
-
+  $('clearChat').onclick = () => { $('chat').innerHTML = ''; addBubble('bot', INTRO[mode]); };
   $('saveSettings').onclick = async () => {
-    try {
-      await api('/api/settings', {goal: +$('goalIn').value});
-      toast('Saqlandi');
-      loadStats();
-    } catch (err) { toast(err.message, true); }
+    try { await api('/api/settings', {goal: +$('goalIn').value}); toast('Saqlandi'); loadStats(); }
+    catch (err) { toast(err.message, true); }
   };
-
   $('speakBtn').onclick = () => {
-    speakOn = !speakOn;
-    localStorage.setItem('hoppy_speak', speakOn ? '1' : '0');
+    speakOn = !speakOn; localStorage.setItem('hoppy_speak', speakOn ? '1' : '0');
     if (!speakOn) stopSpeech();
-    $('speakBtn').textContent = speakOn ? '🔊 Ovoz: yoqilgan' : "🔇 Ovoz: o'chirilgan";
+    $('speakBtn').textContent = speakOn ? 'Ovoz: yoqilgan' : "Ovoz: o'chirilgan";
   };
   $('fxBtn').onclick = () => {
-    fx = !fx;
-    localStorage.setItem('hoppy_fx', fx ? '1' : '0');
-    $('fxBtn').textContent = fx ? '✨ Effektlar: yoqilgan' : "✨ Effektlar: o'chirilgan";
+    fx = !fx; localStorage.setItem('hoppy_fx', fx ? '1' : '0');
+    $('fxBtn').textContent = fx ? 'Effekt: yoqilgan' : "Effekt: o'chirilgan";
   };
-  $('speakBtn').textContent = speakOn ? '🔊 Ovoz: yoqilgan' : "🔇 Ovoz: o'chirilgan";
-  $('fxBtn').textContent = fx ? '✨ Effektlar: yoqilgan' : "✨ Effektlar: o'chirilgan";
+  $('speakBtn').textContent = speakOn ? 'Ovoz: yoqilgan' : "Ovoz: o'chirilgan";
+  $('fxBtn').textContent = fx ? 'Effekt: yoqilgan' : "Effekt: o'chirilgan";
+}
 
-  $('menuBtn').onclick = () => $('side').classList.toggle('open');
+function buildRoadmap() {
+  const items = [
+    ['AI bilan ishlash', "AI nima, nimaga qodir, nimaga yo'q va u bilan to'g'ri muloqot."],
+    ['Prompt yozish', "Rol, kontekst, talab, format, misol: to'liq prompt yozish."],
+    ['Video prompt', "Kamera, yorug'lik, harakat, uslub: professional video prompt."],
+    ['Flow bilan video', "Matn va rasmdan video, sahnalarni ulash, yakuniy loyiha."],
+    ['Arena', "Modellarni bir xil prompt bilan solishtirish va eng yaxshisini tanlash."]
+  ];
+  const box = $('roadmap');
+  items.forEach((it, i) => {
+    const c = el('div', 'card');
+    c.append(el('div', 'n', '0' + (i + 1)), el('h3', '', it[0]), el('p', '', it[1]));
+    box.appendChild(c);
+  });
 }
 
 async function init() {
-  bindUI();
-  setAuthMode('login');
-  setMood('neutral');
+  bindUI(); buildRoadmap(); setAuthMode('login');
+  try { cfg = await (await fetch('/api/config')).json(); $('cfgLessons').textContent = cfg.lessons; } catch (e) {}
   try {
-    const j = await api('/api/me');
-    if (j.user) enter(j.user); else showAuth();
-  } catch (e) {
-    showAuth();
-  }
+    const r = await fetch('/api/me');
+    const j = await r.json();
+    if (j.user) onLoggedIn(j.user);
+  } catch (e) {}
 }
 init();
 </script>
