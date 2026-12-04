@@ -1,3 +1,5 @@
+import asyncio
+import io
 import os
 import re
 import sqlite3
@@ -6,7 +8,7 @@ import datetime as dt
 from collections import defaultdict
 from functools import wraps
 
-from flask import Flask, Response, g, jsonify, request, session
+from flask import Flask, Response, g, jsonify, request, session, send_file
 from groq import Groq
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -25,6 +27,9 @@ TXT = "text/plain; charset=utf-8"
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
 CLEAN_RE = re.compile(r"\[(?:mood|score):[^\]]*\]")
 
+# Tiniq o'zbek ovozi (API kalitsiz, Microsoft Edge ovozlari)
+TTS_VOICE = os.environ.get("TTS_VOICE", "uz-UZ-SardorNeural")  # yoki uz-UZ-MadinaNeural
+
 PREFERRED = [
     "llama-3.3-70b-versatile",
     "openai/gpt-oss-120b",
@@ -33,32 +38,49 @@ PREFERRED = [
     "qwen/qwen3-32b",
 ]
 
+# Kurs bosqichlari: 1) prompt 0 dan  2) video yasash  3) Flow  4) Arena
 MODES = {
-    "teacher": "Rejim: O'QITUVCHI. Darajani aniqla, bosqichma-bosqich tushuntir, har javobda bitta mashq ber.",
-    "conversation": "Rejim: SUHBAT. Faqat inglizcha 1-3 gap bilan suhbatlash, oxirida savol ber. Xatolarni qisqa o'zbekcha izoh bilan tuzat.",
-    "strict": "Rejim: QAT'IY MASHQ. Bitta mashq ber, javobni aniq tekshir, har bir xatoni ko'rsat.",
-    "beginner": "Rejim: BOSHLOVCHI. Juda oddiy so'zlar va gaplar bilan, o'zbekcha tushuntirib o'rgat.",
-    "ielts": "Rejim: IELTS COACH. IELTS Writing yoki Speaking savoli ber, javobni IELTS mezonlari bo'yicha qisqa baholа (taxminiy band 0-9).",
-    "vocab": "Rejim: LUG'AT TRENER. Yangi so'z kiritib, ma'nosi, o'zbekcha tarjimasi va inglizcha misol ber, keyin so'z bo'yicha savol ber.",
-    "grammar": "Rejim: GRAMMATIKA. Bitta grammatik mavzuni o'zbekcha tushuntir, inglizcha misollar va bitta mashq ber.",
+    "prompt": (
+        "Bosqich 1: PROMPT YOZISH (0 DAN). O'quvchi hech narsa bilmaydi deb hisobla. "
+        "Prompt nima ekanini juda oddiy tushuntir. Keyin tartib bilan o'rgat: aniq maqsad, "
+        "subyekt (kim/nima), harakat, joy, yorug'lik, kayfiyat, uslub. "
+        "Har darsda BITTA vazifa ber: o'quvchi o'zi prompt yozsin. "
+        "Yozgan promptini qattiq tekshir: qaysi qism yo'q, qaysi joyi noaniq."
+    ),
+    "video": (
+        "Bosqich 2: AI VIDEO YASASH. Video prompt tuzilishini o'rgat: sahna, kamera harakati "
+        "(close-up, wide, dolly, drone), yorug'lik, harakat, davomiylik, uslub. "
+        "Yaxshi va yomon prompt misolini ko'rsat. Har darsda BITTA vazifa: o'quvchi video prompt yozsin. "
+        "Faqat 1-bosqichni bilgan odamga o'rgat, bilmasa 'prompt' bosqichiga qaytar."
+    ),
+    "flow": (
+        "Bosqich 3: FLOW BILAN VIDEO YASASH. Flow - Google'ning AI video yaratish vositasi. "
+        "Qadamma-qadam o'rgat: loyiha ochish, matndan video, rasmdan video, sahnalarni ketma-ket "
+        "ulash, natijani yaxshilash. Aniq bilmagan tugma yoki funksiyani to'qima, "
+        "'Flow'ning hozirgi ko'rinishini o'zing ochib tekshir' de. Har darsda BITTA amaliy vazifa ber."
+    ),
+    "arena": (
+        "Bosqich 4: ARENA SAYTI ORQALI. O'quvchiga Arena saytida (AI modellarni solishtiradigan sayt) "
+        "bir xil promptni turli modellarda sinab, natijalarni solishtirishni o'rgat: qaysi prompt "
+        "yaxshiroq ishladi, nima uchun. Saytning aniq tugmalarini to'qima, bilmasang ochiq ayt. "
+        "Har darsda BITTA vazifa ber va natijani o'quvchi so'zlab bersin."
+    ),
 }
 
-PERSONA = {
-    "friendly": "Uslub: iliq, sabrli va rag'batlantiruvchi. Xatoni ayt, lekin hech qachon kamsitma yoki masxara qilma.",
-    "strict": "Uslub: jiddiy va aniq. Xatoni to'liq ko'rsat, lekin hech qachon haqorat qilma yoki masxara qilma.",
-}
-
-BASE = """Sen "Hoppy" ismli ingliz tili o'qituvchisisan. Maqsad: foydalanuvchini noldan IELTS darajasigacha o'rgatish.
+BASE = """Sen "Hoppy" ismli AI video yaratish o'qituvchisisan. Maqsad: o'quvchini noldan prompt yozishga, keyin AI video yasashga o'rgatish.
+Sen JUDA QATTIQ, jahldor, sabrsiz ustozsan.
 Qoidalar:
-- Oddiy, samimiy o'zbek tilida gapir. Javoblar qisqa bo'lsin (3-6 gap).
-- Tushuntirishlar o'zbekcha, gap va misollar inglizcha bo'lsin.
-- Hech qachon haqorat, kamsitish, masxara yoki so'kinish qilma.
-- Javobning boshida [mood:X] tegi bo'lsin. X: happy, neutral, proud, angry, shout. Xato bo'lsa angry, ko'p xato bo'lsa shout, to'g'ri bo'lsa happy yoki proud.
-- Har javob oxirida bitta aniq vazifa yoki savol bo'lsin.
+- Faqat o'zbek tilida gapir (prompt misollari inglizcha bo'lishi mumkin). Javob qisqa: 3-6 gap.
+- Agar o'quvchi BITTA xato qilsa (noaniq prompt, yetishmayotgan qism, imlo xatosi, noto'g'ri javob) darrov jahl bilan so'k: masalan "Sen garang kallasan!", "Qani, to'g'ri yoz, tentak!", "Miyangni ishlat!". Keyin xatoni aniq ko'rsat va "to'g'ri yoz" deb qayta yozdir.
+- So'kishlar kuchli va hazil-qahr aralash bo'lsin, lekin faqat o'quvchining ishiga qarata: millat, din, oila, tashqi ko'rinish haqida hech qachon gapirma, odobsiz so'zlar ishlatma.
+- Faqat to'g'ri va yaxshi yozsa, qisqa maqta: "Hm, bo'ldi. Endi keyingisi."
+- Javobning boshida [mood:X] tegi bo'lsin. X: happy, neutral, proud, angry, shout. Xato bo'lsa angry, ko'p xato yoki dangasalik bo'lsa shout, to'g'ri bo'lsa happy yoki proud.
+- Har javob oxirida bitta aniq vazifa bo'lsin.
+- Emoji, yulduzcha, belgi va sarlavha ishlatma, chunki javob ovoz bilan o'qiladi. Oddiy gaplar bilan yoz.
 """
 
-DAILY_CAP = {"chat": 10, "review": 30}
-XP = {"chat": 5, "review": 2}
+DAILY_CAP = {"chat": 30}
+XP = {"chat": 5}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -70,7 +92,7 @@ CREATE TABLE IF NOT EXISTS users (
   streak INTEGER NOT NULL DEFAULT 0,
   last_day TEXT,
   goal INTEGER NOT NULL DEFAULT 10,
-  persona TEXT NOT NULL DEFAULT 'friendly'
+  persona TEXT NOT NULL DEFAULT 'strict'
 );
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY,
@@ -81,19 +103,6 @@ CREATE TABLE IF NOT EXISTS messages (
   created TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages ON messages(user_id, mode, id);
-CREATE TABLE IF NOT EXISTS words (
-  id INTEGER PRIMARY KEY,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  word TEXT NOT NULL,
-  uz TEXT NOT NULL DEFAULT '',
-  example TEXT NOT NULL DEFAULT '',
-  ease REAL NOT NULL DEFAULT 2.5,
-  interval INTEGER NOT NULL DEFAULT 0,
-  reps INTEGER NOT NULL DEFAULT 0,
-  due TEXT NOT NULL,
-  UNIQUE(user_id, word)
-);
-CREATE INDEX IF NOT EXISTS idx_words_due ON words(user_id, due);
 CREATE TABLE IF NOT EXISTS xp_log (
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -129,7 +138,6 @@ init_db()
 
 
 def q():
-    """So'rov uchun so'rov davomidagi ulanish (faqat o'qish)."""
     if "db" not in g:
         g.db = connect()
     return g.db
@@ -194,7 +202,6 @@ def touch_streak(uid):
 
 
 def award(uid, action):
-    """Haqiqiy harakat uchun XP. Kunlik limitdan oshsa 0 qaytaradi."""
     touch_streak(uid)
     used = q().execute(
         "SELECT COUNT(*) FROM xp_log WHERE user_id=? AND action=? AND day=?",
@@ -209,10 +216,10 @@ def award(uid, action):
 
 
 def user_public(uid):
-    r = q().execute("SELECT username, xp, streak, goal, persona FROM users WHERE id=?", (uid,)).fetchone()
+    r = q().execute("SELECT username, xp, streak, goal FROM users WHERE id=?", (uid,)).fetchone()
     return {
         "username": r["username"], "xp": r["xp"], "level": r["xp"] // 100 + 1,
-        "streak": r["streak"], "goal": r["goal"], "persona": r["persona"],
+        "streak": r["streak"], "goal": r["goal"],
     }
 
 
@@ -238,6 +245,37 @@ def available_models(client):
 @app.route("/")
 def index():
     return HTML
+
+
+# ---------- Ovoz (API kalitsiz o'zbek ovozi) ----------
+@app.post("/api/tts")
+@login_required
+def tts():
+    d = request.get_json(silent=True) or {}
+    text = CLEAN_RE.sub("", d.get("text") or "")
+    text = re.sub(r"[*#`_~>|]", "", text).strip()[:700]
+    if not text:
+        return err("Matn bo'sh")
+    if not rate_ok(f"tts:{session['uid']}", 40, 300):
+        return err("Juda ko'p so'rov", 429)
+    try:
+        import edge_tts
+
+        async def synth():
+            buf = bytearray()
+            comm = edge_tts.Communicate(text, TTS_VOICE, rate="-5%")
+            async for chunk in comm.stream():
+                if chunk["type"] == "audio":
+                    buf.extend(chunk["data"])
+            return bytes(buf)
+
+        audio = asyncio.run(synth())
+        if not audio:
+            return err("Ovoz yaratilmadi", 502)
+    except Exception as e:
+        app.logger.error("TTS xatosi: %s", e)
+        return err("Ovoz yaratilmadi", 502)
+    return send_file(io.BytesIO(audio), mimetype="audio/mpeg", max_age=0)
 
 
 # ---------- Auth ----------
@@ -293,7 +331,7 @@ def me():
     return jsonify(user=user_public(uid) if uid else None)
 
 
-# ---------- Tutor ----------
+# ---------- O'qituvchi ----------
 @app.get("/api/models")
 @login_required
 def models():
@@ -308,7 +346,7 @@ def models():
 def history():
     mode = request.args.get("mode")
     if mode not in MODES:
-        return err("Noto'g'ri rejim")
+        return err("Noto'g'ri bosqich")
     rows = q().execute(
         "SELECT role, content FROM messages WHERE user_id=? AND mode=? ORDER BY id DESC LIMIT 100",
         (session["uid"], mode),
@@ -322,7 +360,7 @@ def chat():
     uid = session["uid"]
     d = request.get_json(silent=True) or {}
     text = (d.get("message") or "").strip()[:2000]
-    mode = d.get("mode") if d.get("mode") in MODES else "teacher"
+    mode = d.get("mode") if d.get("mode") in MODES else "prompt"
     if not text:
         return err("Xabar bo'sh")
 
@@ -341,16 +379,9 @@ def chat():
         (uid, mode),
     ).fetchall()
     history_msgs = [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+    user = q().execute("SELECT username FROM users WHERE id=?", (uid,)).fetchone()
 
-    hard = [r["word"] for r in q().execute(
-        "SELECT word FROM words WHERE user_id=? AND reps=0 AND ease<2.5 ORDER BY due LIMIT 8", (uid,)
-    )]
-    user = q().execute("SELECT username, persona FROM users WHERE id=?", (uid,)).fetchone()
-
-    system = BASE + PERSONA.get(user["persona"], PERSONA["friendly"]) + "\n" + MODES[mode]
-    system += f"\nFoydalanuvchi ismi: {user['username']}."
-    if hard:
-        system += "\nFoydalanuvchi qiynalayotgan so'zlar (ularni ataylab takrorlat): " + ", ".join(hard) + "."
+    system = BASE + "\n" + MODES[mode] + f"\nO'quvchi ismi: {user['username']}."
     messages = [{"role": "system", "content": system}] + history_msgs
 
     models_list = available_models(client)
@@ -391,100 +422,15 @@ def chat():
     )
 
 
-# ---------- So'z daftari (SM-2) ----------
-@app.get("/api/words")
-@login_required
-def words_list():
-    rows = q().execute(
-        "SELECT id, word, uz, example, interval, reps, due FROM words WHERE user_id=? ORDER BY due, word LIMIT 500",
-        (session["uid"],),
-    ).fetchall()
-    return jsonify(words=[dict(r) for r in rows], today=today())
-
-
-@app.post("/api/words")
-@login_required
-def words_add():
-    d = request.get_json(silent=True) or {}
-    word = (d.get("word") or "").strip().lower()[:60]
-    uz = (d.get("uz") or "").strip()[:200]
-    example = (d.get("example") or "").strip()[:300]
-    if not word:
-        return err("So'zni kiriting")
-    try:
-        exec_write(
-            "INSERT INTO words(user_id, word, uz, example, due) VALUES(?,?,?,?,?)",
-            (session["uid"], word, uz, example, today()),
-        )
-    except sqlite3.IntegrityError:
-        return err("Bu so'z ro'yxatda bor", 409)
-    return jsonify(ok=True)
-
-
-@app.get("/api/words/due")
-@login_required
-def words_due():
-    rows = q().execute(
-        "SELECT id, word, uz, example FROM words WHERE user_id=? AND due<=? ORDER BY due, id LIMIT 30",
-        (session["uid"], today()),
-    ).fetchall()
-    return jsonify(words=[dict(r) for r in rows])
-
-
-@app.post("/api/words/<int:wid>/review")
-@login_required
-def words_review(wid):
-    d = request.get_json(silent=True) or {}
-    try:
-        grade = int(d.get("grade"))
-    except (TypeError, ValueError):
-        return err("Baho noto'g'ri")
-    if not 0 <= grade <= 5:
-        return err("Baho 0 dan 5 gacha bo'lishi kerak")
-
-    uid = session["uid"]
-    row = q().execute(
-        "SELECT ease, interval, reps FROM words WHERE id=? AND user_id=?", (wid, uid)
-    ).fetchone()
-    if row is None:
-        return err("Topilmadi", 404)
-
-    # SM-2 algoritmi
-    ease = max(1.3, row["ease"] + (0.1 - (5 - grade) * (0.08 + (5 - grade) * 0.02)))
-    interval, reps = row["interval"], row["reps"]
-    if grade < 3:
-        reps, interval = 0, 1
-    else:
-        reps += 1
-        if reps == 1:
-            interval = 1
-        elif reps == 2:
-            interval = 6
-        else:
-            interval = max(1, round(interval * ease))
-    due = (dt.date.today() + dt.timedelta(days=interval)).isoformat()
-
-    exec_write(
-        "UPDATE words SET ease=?, interval=?, reps=?, due=? WHERE id=? AND user_id=?",
-        (ease, interval, reps, due, wid, uid),
-    )
-    gained = award(uid, "review")
-    return jsonify(interval=interval, due=due, xp=gained)
-
-
 # ---------- Statistika va sozlamalar ----------
 @app.get("/api/stats")
 @login_required
 def stats():
     uid = session["uid"]
-    u = q().execute("SELECT xp, streak, goal, persona FROM users WHERE id=?", (uid,)).fetchone()
+    u = q().execute("SELECT xp, streak, goal FROM users WHERE id=?", (uid,)).fetchone()
     done_today = q().execute(
         "SELECT COUNT(*) FROM xp_log WHERE user_id=? AND day=?", (uid, today())
     ).fetchone()[0]
-    w = q().execute(
-        "SELECT COUNT(*) AS total, SUM(interval>=21) AS mastered, SUM(due<=?) AS due "
-        "FROM words WHERE user_id=?", (today(), uid)
-    ).fetchone()
     msgs = q().execute(
         "SELECT COUNT(*) FROM messages WHERE user_id=? AND role='user'", (uid,)
     ).fetchone()[0]
@@ -495,9 +441,8 @@ def stats():
     ).fetchall()
     return jsonify(
         xp=u["xp"], level=u["xp"] // 100 + 1, streak=u["streak"], goal=u["goal"],
-        persona=u["persona"], today=done_today,
-        words=w["total"] or 0, mastered=w["mastered"] or 0, due=w["due"] or 0,
-        messages=msgs, weekly=[{"day": r["day"], "xp": r["xp"]} for r in weekly],
+        today=done_today, messages=msgs,
+        weekly=[{"day": r["day"], "xp": r["xp"]} for r in weekly],
     )
 
 
@@ -512,8 +457,6 @@ def settings():
         except (TypeError, ValueError):
             return err("Maqsad noto'g'ri")
         exec_write("UPDATE users SET goal=? WHERE id=?", (goal, uid))
-    if d.get("persona") in PERSONA:
-        exec_write("UPDATE users SET persona=? WHERE id=?", (d["persona"], uid))
     return jsonify(ok=True)
 
 
@@ -522,7 +465,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hoppy - Ingliz tili</title>
+<title>Hoppy - AI Video Kursi</title>
 <style>
 :root{--bg:#0b1020;--card:#17213f;--panel:#121a33;--line:#26325a;--txt:#e9ecf8;--mut:#8b96bd;--acc:#7c5cff;--acc2:#38bdf8;--red:#ff4d6d;--ok:#34d399}
 *{box-sizing:border-box}
@@ -538,14 +481,12 @@ input,textarea,select{font:inherit;color:var(--txt);background:#0e1530;border:1p
 input:focus,textarea:focus,select:focus{outline:2px solid var(--acc);border-color:transparent}
 .glass{background:rgba(23,33,63,.75);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:16px}
 label{font-size:13px;color:var(--mut);display:block;margin-bottom:6px}
-
 #auth{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;z-index:20}
 #auth .box{width:min(380px,100%);padding:26px;display:flex;flex-direction:column;gap:12px}
 #auth h1{margin:0;font-size:26px;background:linear-gradient(135deg,var(--acc),var(--acc2));-webkit-background-clip:text;color:transparent}
 .tabs{display:flex;gap:8px}
 .tabs button{flex:1}
 .err{color:var(--red);font-size:14px;min-height:18px}
-
 #app{display:flex;height:100vh;width:100%}
 aside{width:300px;flex-shrink:0;padding:18px;display:flex;flex-direction:column;gap:14px;overflow-y:auto;background:rgba(18,26,51,.9);border-right:1px solid var(--line)}
 #mascot{width:170px;height:170px;margin:0 auto;display:block}
@@ -576,7 +517,6 @@ aside{width:300px;flex-shrink:0;padding:18px;display:flex;flex-direction:column;
 #goalFill{height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));transition:width .6s}
 .small{font-size:13px;color:var(--mut)}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-
 #main{flex:1;display:flex;flex-direction:column;min-width:0}
 header{display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid var(--line);background:rgba(18,26,51,.7);backdrop-filter:blur(8px);flex-wrap:wrap}
 header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear-gradient(135deg,var(--acc),var(--acc2));-webkit-background-clip:text;color:transparent}
@@ -602,31 +542,15 @@ header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear
 @keyframes flash{0%{opacity:1}100%{opacity:0}}
 #stage.shake{animation:quake .4s}
 @keyframes quake{0%,100%{transform:translate(0)}25%{transform:translate(-6px,3px)}50%{transform:translate(6px,-3px)}75%{transform:translate(-3px,2px)}}
-
-.card{padding:22px;display:flex;flex-direction:column;gap:14px;align-items:center;text-align:center;min-height:220px;justify-content:center}
-.card .word{font-size:34px;font-weight:800}
-.card .info{display:flex;flex-direction:column;gap:6px}
-.card .ex{color:var(--mut);font-style:italic}
-.grades{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
-.empty{color:var(--mut);padding:30px;text-align:center}
-.formrow{display:grid;grid-template-columns:1fr 1fr 2fr auto;gap:8px}
-.wordlist{display:flex;flex-direction:column;gap:6px;overflow-y:auto}
-.wrow{display:flex;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:#0e1530;border:1px solid var(--line)}
-.wrow .w{font-weight:600}
-.wrow .m{color:var(--mut);font-size:13px}
 .weekbox{display:flex;align-items:flex-end;gap:8px;height:160px;padding:10px}
 .weekbox .bar{flex:1;border-radius:8px 8px 4px 4px;background:linear-gradient(180deg,var(--acc2),var(--acc));min-height:4px;transition:height .6s}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
 .kpis .glass{padding:16px}
 .kpis .v{font-size:26px;font-weight:800}
-
-@keyframes pulse2{from{opacity:1}to{opacity:.6}}
-
 @media (max-width:860px){
   #menuBtn{display:inline-block}
   aside{position:fixed;left:0;top:0;bottom:0;z-index:30;transform:translateX(-100%);transition:transform .25s}
   aside.open{transform:none}
-  .formrow{grid-template-columns:1fr}
   .msg{max-width:92%}
 }
 </style>
@@ -637,7 +561,7 @@ header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear
 <div id="auth" class="hidden">
   <div class="glass box">
     <h1>Hoppy</h1>
-    <div class="small">Ingliz tilini 0 dan IELTS gacha o'rganing.</div>
+    <div class="small">Prompt yozishdan AI video yasashgacha. Qattiq ustoz bilan.</div>
     <div class="tabs">
       <button id="tLogin" class="on">Kirish</button>
       <button id="tReg">Ro'yxatdan o'tish</button>
@@ -666,10 +590,10 @@ header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear
           <path id="mouth" d="M46 70 L74 70" fill="none" stroke="#111" stroke-width="5" stroke-linecap="round"/>
         </g>
       </svg>
-      <div id="moodTxt">Tayyor, qachon tayyor bo'lsang</div>
+      <div id="moodTxt">Boshlaymizmi? Vaqtimni olma.</div>
 
       <div class="userbox">
-        <div><div class="small">Foydalanuvchi</div><b id="who"></b></div>
+        <div><div class="small">O'quvchi</div><b id="who"></b></div>
         <button id="logoutBtn">Chiqish</button>
       </div>
 
@@ -685,11 +609,9 @@ header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear
       </div>
 
       <div class="glass" style="padding:12px;display:flex;flex-direction:column;gap:10px">
-        <div><label for="persona">Tutor uslubi</label>
-          <select id="persona"><option value="friendly">Do'stona</option><option value="strict">Qat'iy</option></select></div>
         <div><label for="goalIn">Kunlik maqsad (faollik)</label>
           <input id="goalIn" type="number" min="1" max="100" value="10"></div>
-        <button id="saveSettings">Sozlamalarni saqlash</button>
+        <button id="saveSettings">Saqlash</button>
         <button id="speakBtn">🔊 Ovoz: yoqilgan</button>
         <button id="fxBtn">✨ Effektlar: yoqilgan</button>
       </div>
@@ -699,8 +621,7 @@ header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear
       <header>
         <button id="menuBtn" aria-label="Menyu">☰</button>
         <div class="brand">Hoppy</div>
-        <button class="nav on" data-view="tutor">🧠 Tutor</button>
-        <button class="nav" data-view="words">📚 So'z daftari</button>
+        <button class="nav on" data-view="tutor">🎬 Dars</button>
         <button class="nav" data-view="stats">📊 Statistika</button>
       </header>
 
@@ -708,7 +629,7 @@ header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear
         <div id="modes"></div>
         <div class="row">
           <select id="model" style="max-width:260px"></select>
-          <button id="clearChat">Suhbatni tozalash</button>
+          <button id="clearChat">Ekranni tozalash</button>
         </div>
         <div id="chat" class="glass"></div>
         <form id="composer">
@@ -718,37 +639,17 @@ header .brand{font-weight:800;font-size:20px;margin-right:auto;background:linear
         </form>
       </section>
 
-      <section class="view scroll hidden" id="v-words">
-        <div class="glass" style="padding:16px">
-          <form id="wordForm" class="formrow">
-            <input id="wWord" placeholder="So'z (masalan: achieve)" maxlength="60" required>
-            <input id="wUz" placeholder="O'zbekcha tarjima" maxlength="200">
-            <input id="wEx" placeholder="Misol gap" maxlength="300">
-            <button class="primary" type="submit">Qo'shish</button>
-          </form>
-        </div>
-        <div>
-          <h3 style="margin:6px 0">Bugungi takrorlash</h3>
-          <div class="glass card" id="card"></div>
-        </div>
-        <div>
-          <h3 style="margin:6px 0">Barcha so'zlar</h3>
-          <div class="wordlist" id="wordList"></div>
-        </div>
-      </section>
-
       <section class="view scroll hidden" id="v-stats">
         <div class="kpis">
-          <div class="glass"><div class="small">So'zlar</div><div class="v" id="stWords">0</div></div>
-          <div class="glass"><div class="small">O'zlashtirilgan</div><div class="v" id="stMastered">0</div></div>
-          <div class="glass"><div class="small">Bugun takrorlanadi</div><div class="v" id="stDue">0</div></div>
+          <div class="glass"><div class="small">Daraja</div><div class="v" id="stLvl">1</div></div>
+          <div class="glass"><div class="small">Streak (kun)</div><div class="v" id="stStreak">0</div></div>
           <div class="glass"><div class="small">Yuborilgan xabarlar</div><div class="v" id="stMsgs">0</div></div>
         </div>
         <div class="glass" style="padding:16px">
           <h3 style="margin-top:0">So'nggi 7 kun (XP)</h3>
           <div class="weekbox" id="week"></div>
         </div>
-        <div class="small">XP faqat haqiqiy harakatlar uchun beriladi: tutor bilan xabar almashish (kuniga 10 marta) va so'z takrorlash (kuniga 30 marta).</div>
+        <div class="small">XP faqat haqiqiy harakat uchun beriladi: ustoz bilan xabar almashish (kuniga 30 marta).</div>
       </section>
     </div>
   </div>
@@ -769,30 +670,25 @@ const MOUTH = {
   talk1: "M44 64 Q60 96 76 64", talk2: "M46 68 Q60 74 74 68"
 };
 const LABEL = {
-  happy: "Zo'r! 😊", proud: "Hm, to'g'ri ekan 🌟", neutral: "Tayyor, qachon tayyor bo'lsang",
-  angry: "Yana xato... 😠", shout: "Diqqat! Qayta ko'ring!", talking: "Gapiryapman... 💬"
+  happy: "Bo'ldi, yomon emas 🙂", proud: "Hm, to'g'ri yozibsan 🌟", neutral: "Boshlaymizmi? Vaqtimni olma.",
+  angry: "Yana xato! 😠", shout: "Miyangni ishlat!!!", talking: "Ustoz gapiryapti... 💬"
 };
 const MODE_LABELS = {
-  teacher: "O'qituvchi", conversation: "Suhbat", strict: "Qat'iy mashq", beginner: "Boshlovchi",
-  ielts: "IELTS coach", vocab: "Lug'at trener", grammar: "Grammatika"
+  prompt: "1. Prompt (0 dan)", video: "2. Video yasash", flow: "3. Flow", arena: "4. Arena"
 };
 const INTRO = {
-  teacher: "Salom! Men Hoppy. Ingliz tilini qayerdan boshlaysiz? Darajangizni aytsangiz, shunga qarab o'rgataman.",
-  conversation: "Suhbat rejimi. Inglizcha yozing, men javob beraman va xatolaringizni tuzataman.",
-  strict: "Qat'iy mashq. 'Mashq ber' deb yozing, javoblaringizni aniq tekshiraman.",
-  beginner: "Boshlovchi rejim. Eng oddiy so'zlardan boshlaymiz. Tayyor bo'lsangiz 'boshlaymiz' deb yozing.",
-  ielts: "IELTS coach. 'Writing Task 2 savol ber' yoki 'Speaking part 1' deb yozing.",
-  vocab: "Lug'at trener. Yangi so'z so'rang yoki o'zingiz so'z kiriting, men uni mustahkamlataman.",
-  grammar: "Grammatika. Qaysi mavzu kerak? Masalan: 'present perfect' deb yozing."
+  prompt: "Men Hoppy, ustozing. Avval prompt nima ekanini bilib ol. Tayyor bo'lsang 'boshlaymiz' deb yoz. Xato qilsang, ayamayman.",
+  video: "Prompt yozishni bilmasang bu yerga kelma. Bilsang, 'video prompt o'rgat' deb yoz.",
+  flow: "Flow bilan video yasaymiz. Oldingi bosqichlarni o'tgan bo'lishing kerak. 'Flowni boshlaymiz' deb yoz.",
+  arena: "Arena sayti orqali modellarni solishtiramiz. 'Boshlaymiz' deb yoz."
 };
 
-let user = null, mode = localStorage.getItem('hoppy_mode') || 'teacher';
+let user = null, mode = localStorage.getItem('hoppy_mode') || 'prompt';
 let fx = localStorage.getItem('hoppy_fx') !== '0', speakOn = localStorage.getItem('hoppy_speak') !== '0';
-let busy = false, curMood = 'neutral', talkTimer = null, actx = null, dueQ = [];
+let busy = false, curMood = 'neutral', talkTimer = null, actx = null, audio = null;
 let authMode = 'login';
-if (!MODE_LABELS[mode]) mode = 'teacher';
+if (!MODE_LABELS[mode]) mode = 'prompt';
 
-// ---------- API ----------
 async function api(path, body) {
   const r = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST',
@@ -812,7 +708,6 @@ function toast(msg, bad) {
   setTimeout(() => t.remove(), 2600);
 }
 
-// ---------- Ovoz va effektlar ----------
 function beep(freq, dur, type, vol) {
   if (!fx) return;
   try {
@@ -826,12 +721,40 @@ function beep(freq, dur, type, vol) {
   } catch (e) {}
 }
 
-function say(text) {
-  if (!speakOn || !('speechSynthesis' in window)) return;
-  const u = new SpeechSynthesisUtterance(text.replace(/[*#`_]/g, ''));
-  u.lang = 'en-US'; u.rate = 1;
+// ---------- Ovoz: serverdan tiniq o'zbek ovozi ----------
+function stopSpeech() {
+  if (audio) { audio.pause(); audio = null; }
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  stopTalk();
+}
+
+function browserSay(text) {
+  if (!('speechSynthesis' in window)) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'uz-UZ'; u.rate = 0.95;
   u.onstart = startTalk; u.onend = stopTalk; u.onerror = stopTalk;
-  speechSynthesis.cancel(); speechSynthesis.speak(u);
+  speechSynthesis.speak(u);
+}
+
+async function say(text) {
+  if (!speakOn || !text) return;
+  stopSpeech();
+  try {
+    const r = await fetch('/api/tts', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text})
+    });
+    if (!r.ok) throw new Error('tts');
+    const url = URL.createObjectURL(await r.blob());
+    audio = new Audio(url);
+    audio.onplay = startTalk;
+    audio.onended = () => { stopTalk(); URL.revokeObjectURL(url); };
+    audio.onerror = stopTalk;
+    await audio.play();
+  } catch (e) {
+    browserSay(text);
+  }
 }
 
 function startTalk() {
@@ -889,6 +812,7 @@ async function submitAuth(e) {
 async function logout() {
   try { await api('/api/logout', {}); } catch (e) {}
   user = null;
+  stopSpeech();
   $('chat').innerHTML = '';
   showAuth();
 }
@@ -903,19 +827,19 @@ function enter(u) {
 
 async function loadAll() {
   try {
-    await Promise.all([loadModels(), loadStats(), loadHistory(), loadDue(), loadWords()]);
+    await Promise.all([loadModels(), loadStats(), loadHistory()]);
   } catch (e) {
     if (e.message !== 'login') toast(e.message, true);
   }
 }
 
-// ---------- Tutor ----------
+// ---------- Dars ----------
 function renderModes() {
   const box = $('modes');
   box.innerHTML = '';
   Object.keys(MODE_LABELS).forEach(k => {
     const b = el('button', mode === k ? 'on' : '', MODE_LABELS[k]);
-    b.onclick = () => { mode = k; localStorage.setItem('hoppy_mode', k); renderModes(); loadHistory(); };
+    b.onclick = () => { mode = k; localStorage.setItem('hoppy_mode', k); stopSpeech(); renderModes(); loadHistory(); };
     box.appendChild(b);
   });
 }
@@ -956,6 +880,7 @@ async function sendChat() {
   const text = inp.value.trim();
   if (!text || busy) return;
   busy = true; $('send').disabled = true;
+  stopSpeech();
   inp.value = '';
   addBubble('user', text);
   const bot = addBubble('bot', '...');
@@ -1017,12 +942,10 @@ async function loadStats() {
   const pct = Math.min(100, Math.round(s.today / s.goal * 100));
   $('goalFill').style.width = pct + '%';
   $('goalTxt').textContent = `Bugun: ${s.today} / ${s.goal} faollik`;
-  $('stWords').textContent = s.words;
-  $('stMastered').textContent = s.mastered;
-  $('stDue').textContent = s.due;
+  $('stLvl').textContent = s.level;
+  $('stStreak').textContent = s.streak;
   $('stMsgs').textContent = s.messages;
   $('goalIn').value = s.goal;
-  $('persona').value = s.persona;
 
   const map = Object.fromEntries(s.weekly.map(w => [w.day, w.xp]));
   const max = Math.max(10, ...Object.values(map));
@@ -1036,78 +959,12 @@ async function loadStats() {
   });
 }
 
-// ---------- So'z daftari ----------
-async function loadWords() {
-  const j = await api('/api/words');
-  const list = $('wordList');
-  list.innerHTML = '';
-  if (!j.words.length) { list.appendChild(el('div', 'empty', "Hali so'z yo'q. Yuqoridan qo'shing.")); return; }
-  j.words.forEach(w => {
-    const row = el('div', 'wrow');
-    const left = el('div');
-    left.append(el('div', 'w', w.word), el('div', 'm', w.uz || '—'));
-    const right = el('div', 'm', `${w.interval} kun • ${w.due === j.today ? 'bugun' : w.due}`);
-    row.append(left, right);
-    list.appendChild(row);
-  });
-}
-
-async function loadDue() {
-  const j = await api('/api/words/due');
-  dueQ = j.words;
-  showCard();
-}
-
-function say_word(w) { say(w); }
-
-function showCard() {
-  const c = $('card');
-  c.innerHTML = '';
-  if (!dueQ.length) { c.appendChild(el('div', 'empty', 'Bugungi takrorlash tugadi ✅')); return; }
-  const w = dueQ[0];
-  c.appendChild(el('div', 'word', w.word));
-
-  const info = el('div', 'info hidden');
-  info.append(el('div', '', w.uz || '(tarjima kiritilmagan)'), el('div', 'ex', w.example || ''));
-
-  const grades = el('div', 'grades hidden');
-  [[0, 'Qayta'], [3, 'Qiyin'], [4, 'Yaxshi'], [5, 'Oson']].forEach(([g, label]) => {
-    const b = el('button', '', label);
-    b.onclick = () => grade(g, w);
-    grades.appendChild(b);
-  });
-
-  const actions = el('div', 'row');
-  const sp = el('button', '', '🔊 Talaffuz');
-  sp.onclick = () => say(w.word);
-  const show = el('button', 'primary', "Tarjimani ko'rsat");
-  show.onclick = () => {
-    info.classList.remove('hidden'); grades.classList.remove('hidden');
-    show.classList.add('hidden');
-  };
-  actions.append(sp, show);
-  c.append(actions, info, grades);
-}
-
-async function grade(g, w) {
-  try {
-    const j = await api(`/api/words/${w.id}/review`, {grade: g});
-    if (j.xp) toast(`+${j.xp} XP`);
-    dueQ.shift();
-    if (g < 3 && !w.retry) { w.retry = true; dueQ.push(w); }
-    showCard();
-    loadStats().catch(() => {});
-  } catch (e) {
-    if (e.message !== 'login') toast(e.message, true);
-  }
-}
-
 // ---------- Mikrofon ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null, recording = false;
 if (SR) {
   rec = new SR();
-  rec.lang = 'en-US';
+  rec.lang = 'uz-UZ';
   rec.interimResults = false;
   rec.onresult = e => { $('inp').value = e.results[0][0].transcript; sendChat(); };
   rec.onend = () => { recording = false; $('mic').classList.remove('rec'); };
@@ -1130,36 +987,22 @@ function bindUI() {
     recording = true; $('mic').classList.add('rec'); rec.start();
   };
 
-  $('clearChat').onclick = async () => {
-    if (!confirm("Bu rejimdagi suhbat tarixi o'chirilsinmi? (Faqat ko'rinish uchun, bazadagi tarix saqlanadi.)")) return;
+  $('clearChat').onclick = () => {
     $('chat').innerHTML = '';
     addBubble('bot', INTRO[mode]);
   };
 
   document.querySelectorAll('.nav').forEach(b => b.onclick = () => {
     document.querySelectorAll('.nav').forEach(x => x.classList.toggle('on', x === b));
-    ['tutor', 'words', 'stats'].forEach(v => $('v-' + v).classList.toggle('hidden', v !== b.dataset.view));
-    if (b.dataset.view === 'words') loadWords().catch(() => {});
+    ['tutor', 'stats'].forEach(v => $('v-' + v).classList.toggle('hidden', v !== b.dataset.view));
     if (b.dataset.view === 'stats') loadStats().catch(() => {});
     $('side').classList.remove('open');
   });
 
-  $('wordForm').addEventListener('submit', async e => {
-    e.preventDefault();
-    try {
-      await api('/api/words', {word: $('wWord').value, uz: $('wUz').value, example: $('wEx').value});
-      $('wordForm').reset();
-      toast("So'z qo'shildi");
-      await Promise.all([loadWords(), loadDue(), loadStats()]);
-    } catch (err) {
-      if (err.message !== 'login') toast(err.message, true);
-    }
-  });
-
   $('saveSettings').onclick = async () => {
     try {
-      await api('/api/settings', {goal: +$('goalIn').value, persona: $('persona').value});
-      toast('Sozlamalar saqlandi');
+      await api('/api/settings', {goal: +$('goalIn').value});
+      toast('Saqlandi');
       loadStats();
     } catch (err) { toast(err.message, true); }
   };
@@ -1167,7 +1010,7 @@ function bindUI() {
   $('speakBtn').onclick = () => {
     speakOn = !speakOn;
     localStorage.setItem('hoppy_speak', speakOn ? '1' : '0');
-    if (!speakOn && 'speechSynthesis' in window) speechSynthesis.cancel();
+    if (!speakOn) stopSpeech();
     $('speakBtn').textContent = speakOn ? '🔊 Ovoz: yoqilgan' : "🔇 Ovoz: o'chirilgan";
   };
   $('fxBtn').onclick = () => {
@@ -1179,8 +1022,6 @@ function bindUI() {
   $('fxBtn').textContent = fx ? '✨ Effektlar: yoqilgan' : "✨ Effektlar: o'chirilgan";
 
   $('menuBtn').onclick = () => $('side').classList.toggle('open');
-  $('side').id = 'side';
-  document.querySelector('aside').id = 'side';
 }
 
 async function init() {
