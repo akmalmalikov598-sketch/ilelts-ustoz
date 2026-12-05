@@ -1122,10 +1122,42 @@ td{padding:11px 12px;border-bottom:1px solid var(--line)}
   nav.top .links.open{display:flex}
 }
 nav.top .links{display:flex;gap:4px;align-items:center}
+
+/* ---- Telefon uchun qulaylik va aniq yo'l-yo'riq ---- */
+.lessonbar{background:rgba(212,176,106,.1);border:1px solid rgba(212,176,106,.3);border-radius:14px;padding:12px 14px;font-size:15px;line-height:1.4}
+.lessonbar b{color:var(--gold2)}
+.quick{display:flex;gap:8px;flex-wrap:wrap}
+.quick button{font-size:14px;padding:9px 14px;border-radius:20px}
+#bnav{display:none}
+@media (max-width:900px){
+  body{padding-bottom:70px}
+  #bnav{display:flex;position:fixed;bottom:0;left:0;right:0;z-index:40;background:rgba(13,15,20,.97);backdrop-filter:blur(14px);border-top:1px solid var(--line);padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
+  #bnav button{flex:1;border:0;background:transparent;color:var(--mut);display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;padding:6px 2px;position:relative;border-radius:10px}
+  #bnav button .i{font-size:21px;line-height:1}
+  #bnav button.on{color:var(--gold2);background:var(--s2)}
+  #bnav .badge{top:0;right:14%}
+  #menuBtn{display:none!important}
+  nav.top .wrap{height:56px}
+  nav.top .links{display:flex!important;position:static;background:none;border:0;padding:0}
+  nav.top .links .navb{display:none}
+  #composer{bottom:64px}
+  .toast{bottom:84px;max-width:92%}
+  .lessonbar{font-size:14px}
+  .learn{padding-top:8px}
+  .teacher .avatar{width:64px;height:64px;flex-basis:64px;font-size:26px}
+}
 </style>
 </head>
 <body>
 <div id="flash"></div>
+
+<div id="bnav">
+  <button data-go="home"><span class="i">🏠</span>Bosh</button>
+  <button data-go="learn"><span class="i">📚</span>Dars</button>
+  <button data-go="support"><span class="i">💬</span>Murojaat<span class="badge hidden" id="bSup2">0</span></button>
+  <button data-go="profile"><span class="i">👤</span>Profil</button>
+  <button class="hidden" data-go="admin" id="bnAdmin"><span class="i">⚙️</span>Admin</button>
+</div>
 
 <nav class="top">
   <div class="wrap">
@@ -1236,14 +1268,17 @@ nav.top .links{display:flex;gap:4px;align-items:center}
     </div>
     <div class="chatcol">
       <div class="row">
-        <select id="model" style="max-width:280px"></select>
+        <select id="model" class="hidden"></select>
+        <button class="sm gold" id="helpBtn" type="button">❓ Qanday ishlaydi?</button>
         <button class="sm" id="clearChat">Ekranni tozalash</button>
       </div>
+      <div class="lessonbar" id="lessonBar"></div>
       <div id="chat"></div>
       <div class="note hidden" id="lockBox" style="margin:0">
         <b>Chatga yozish yopiq.</b> Kursga kirish uchun 150 000 so'm to'lang, keyin "Murojaat" bo'limida <b>"To'ladim"</b> deb yozing va chek rasmini yuboring. Administrator tasdiqlagach chat ochiladi.
         <div style="margin-top:10px" class="row"><button class="sm gold" id="lockPay" type="button">To'lov qilish</button><button class="sm" id="lockSup" type="button">Murojaatga o'tish</button></div>
       </div>
+      <div class="quick" id="quick"></div>
       <form id="composer">
         <button id="mic" type="button" title="Gapirish">🎤</button>
         <textarea id="inp" rows="1" placeholder="Javobingizni yozing yoki 🎤 bosib gapiring (Enter: yuborish)"></textarea>
@@ -1305,6 +1340,21 @@ nav.top .links{display:flex;gap:4px;align-items:center}
     <div id="at-su" class="hidden"></div>
   </div>
 </section>
+
+<!-- HELP modal -->
+<div class="modal hidden" id="helpModal">
+  <div class="mbox">
+    <h3>Qanday o'qiladi?</h3>
+    <div class="steps">
+      <div class="step"><b>1</b><div>Pastdagi katakka <b>"boshlaymiz"</b> deb yozing yoki <b>Boshlaymiz</b> tugmasini bosing. Ustoz darsni tushuntiradi.</div></div>
+      <div class="step"><b>2</b><div>Ustoz vazifa beradi. Javobni o'zingiz yozing yoki 🎤 ni bosib gapiring.</div></div>
+      <div class="step"><b>3</b><div>To'g'ri bo'lsa <b>Davom</b> tugmasini bosing, keyingi dars ochiladi. Xato bo'lsa ustoz qayta yozdiradi.</div></div>
+      <div class="step"><b>?</b><div>Tushunmasangiz <b>Tushunmadim</b> tugmasini bosing, ustoz oddiyroq tushuntiradi.</div></div>
+      <div class="step"><b>💬</b><div>Chat yopiq bo'lsa: <b>Murojaat</b> bo'limida to'lov qiling va chek rasmini yuboring.</div></div>
+    </div>
+    <button class="gold" data-close="helpModal" style="padding:14px">Tushundim</button>
+  </div>
+</div>
 
 <!-- AUTH modal -->
 <div class="modal hidden" id="authModal">
@@ -1417,6 +1467,7 @@ function go(v) {
   curView = v;
   document.querySelectorAll('.view').forEach(x => x.classList.toggle('hidden', x.id !== 'v-' + v));
   document.querySelectorAll('.navb').forEach(b => b.classList.toggle('on', b.dataset.go === v));
+  document.querySelectorAll('#bnav button').forEach(b => b.classList.toggle('on', b.dataset.go === v));
   $('links').classList.remove('open');
   window.scrollTo(0, 0);
   if (v === 'learn') loadLearn();
@@ -1494,6 +1545,8 @@ function onLoggedIn(u) {
   $('loginBtn').classList.add('hidden');
   $('logoutBtn').classList.remove('hidden');
   $('navAdmin').classList.toggle('hidden', !u.admin);
+  $('bnAdmin').classList.toggle('hidden', !u.admin);
+  if (!localStorage.getItem('hoppy_help')) { show('helpModal'); localStorage.setItem('hoppy_help', '1'); }
   lastUnread = 0; lastPaid = u.paid;
   clearInterval(pollT);
   pollT = setInterval(poll, 12000);
@@ -1506,7 +1559,8 @@ function onLoggedOut() {
   $('loginBtn').classList.remove('hidden');
   $('logoutBtn').classList.add('hidden');
   $('navAdmin').classList.add('hidden');
-  ['bSup', 'bAdm'].forEach(b => hide(b));
+  $('bnAdmin').classList.add('hidden');
+  ['bSup', 'bAdm', 'bSup2'].forEach(b => hide(b));
   go('home');
 }
 async function logout() {
@@ -1523,6 +1577,8 @@ async function poll() {
     const badge = j.admin ? $('bAdm') : $('bSup');
     badge.textContent = j.unread;
     badge.classList.toggle('hidden', !j.unread);
+    $('bSup2').textContent = j.unread;
+    $('bSup2').classList.toggle('hidden', !j.unread || j.admin);
     if (j.unread > lastUnread) {
       beep(880, 0.25, 'sine', 0.2);
       if (j.admin) toast('Yangi murojaat: ' + (j.who || ''));
@@ -1552,6 +1608,7 @@ function applyLock() {
   const locked = !(user && user.paid);
   $('lockBox').classList.toggle('hidden', !locked);
   $('composer').classList.toggle('hidden', locked);
+  $('quick').classList.toggle('hidden', locked);
 }
 async function refreshMe() {
   try { const j = await (await fetch('/api/me')).json(); if (j.user) { user = j.user; lastPaid = user.paid; } } catch (e) {}
@@ -1565,6 +1622,7 @@ async function loadLearn() {
 async function loadCurriculum() {
   const j = await api('/api/curriculum');
   curr = j.modules;
+  updateLessonBar();
   const box = $('curr');
   box.innerHTML = '';
   curr.forEach((m, i) => {
@@ -1583,6 +1641,26 @@ async function loadCurriculum() {
       d.appendChild(ls);
     }
     box.appendChild(d);
+  });
+}
+function updateLessonBar() {
+  const m = curr.find(x => x.key === mode);
+  const bar = $('lessonBar');
+  if (!m) return;
+  bar.innerHTML = '';
+  if (m.done >= m.lessons.length) {
+    bar.append(el('b', '', m.title + ': '), document.createTextNode("bosqich tugadi! Dastur ro'yxatidan keyingi bosqichni tanlang."));
+    return;
+  }
+  bar.append(el('b', '', m.title + ' · ' + (m.done + 1) + '/' + m.lessons.length + '-dars: '), document.createTextNode(m.lessons[m.done]));
+}
+function buildQuick() {
+  const box = $('quick');
+  box.innerHTML = '';
+  [['Boshlaymiz', 'boshlaymiz'], ['Davom', 'davom'], ['Tushunmadim', 'Tushunmadim, yana oddiyroq va misol bilan tushuntir']].forEach(([a, b]) => {
+    const x = el('button', 'sm', a); x.type = 'button';
+    x.onclick = () => { $('inp').value = b; sendChat(); };
+    box.appendChild(x);
   });
 }
 function addBubble(role, text, angry) {
@@ -1716,7 +1794,7 @@ async function loadSupport() {
   try {
     const j = await api('/api/support');
     renderThread($('supThread'), j.messages, 'user');
-    lastUnread = 0; hide('bSup');
+    lastUnread = 0; hide('bSup'); hide('bSup2');
   } catch (e) { if (!['login', 'paywall'].includes(e.message)) toast(e.message, true); }
 }
 async function sendSupport(e) {
@@ -1879,7 +1957,6 @@ async function adminSupport() {
       catch (err) { toast(err.message, true); }
     };
     pane.append(head, th, f);
-    const b = $('bAdm'); const left = (+b.textContent || 0);
     poll();
   } else {
     pane.appendChild(el('div', 'empty', "Chapdan murojaatni tanlang"));
@@ -1917,6 +1994,7 @@ function bindUI() {
   $('paidMsg').onclick = () => { $('supText').value = "Salom! 150 000 so'mni to'ladim. Chek rasmini yuboryapman."; $('supText').focus(); };
   $('lockPay').onclick = () => openPay(false);
   $('lockSup').onclick = () => go('support');
+  $('helpBtn').onclick = () => show('helpModal');
   $('buyMsg').onclick = () => { $('supText').value = "Salom! Kursni sotib olmoqchiman."; $('supText').focus(); };
   $('supForm').addEventListener('submit', sendSupport);
   $('supFile').onchange = () => { const f = $('supFile').files[0]; $('fileName').textContent = f ? 'Tanlandi: ' + f.name : ''; };
@@ -1962,7 +2040,7 @@ function buildRoadmap() {
 }
 
 async function init() {
-  bindUI(); buildRoadmap(); setAuthMode('login');
+  bindUI(); buildRoadmap(); buildQuick(); setAuthMode('login');
   try { cfg = await (await fetch('/api/config')).json(); $('cfgLessons').textContent = cfg.lessons; } catch (e) {}
   try {
     const r = await fetch('/api/me');
