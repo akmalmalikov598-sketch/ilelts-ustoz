@@ -24,6 +24,7 @@ app.config.update(
 )
 
 DB_PATH = os.environ.get("DB_PATH", "hoppy.db")
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 TXT = "text/plain; charset=utf-8"
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
 CLEAN_RE = re.compile(r"\[(?:mood|score|next)[^\]]*\]")
